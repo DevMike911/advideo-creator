@@ -1,0 +1,41 @@
+[project]
+name = "advideo-creator"
+version = "1.0.0"
+description = "Social media video ad creator powered by Claude and MCP"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # ── Core (MCP + CLI + orchestration) ──
+    "mcp[cli]>=1.26.0",
+    "prompt_toolkit>=3.0.0",
+    "anthropic>=0.42.0",
+    "python-dotenv>=1.0.0",
+    "requests>=2.31.0",
+    "numpy>=1.24.0",
+    # ── Image generation (local SDXL fallback) ──
+    "diffusers>=0.31.0",
+    "torch>=2.0.0",
+    "transformers>=4.40.0",
+    "accelerate>=0.30.0",
+    "Pillow>=10.0.0",
+    "safetensors>=0.4.0",
+    # ── API backends (Replicate, OpenAI, ElevenLabs) ──
+    "replicate>=1.0.0",
+    "openai>=1.0.0",
+    "elevenlabs>=1.0.0",
+    # ── Audio processing ──
+    "pydub>=0.25.0",
+    # ── Multilingual text rendering (Arabic RTL, bidi) ──
+    "arabic-reshaper>=3.0.0",
+    "python-bidi>=0.6.0",
+    # ── Video composition & export ──
+    "moviepy>=1.0.3",
+    "opencv-python-headless>=4.8.0",
+    "ffmpeg-python>=0.2.0",
+    # ── Quality gates (image grading + music analysis) ──
+    "open-clip-torch>=2.24.0",
+    "librosa>=0.10.0",
+]
+
+[project.optional-dependencies]
+whisper = ["faster-whisper>=1.0.0"]
