@@ -18,6 +18,7 @@ from mcp.server.fastmcp import FastMCP
 
 from audio_engine import ElevenLabsVoiceEngine, MusicEngine, OpenAIVoiceEngine, create_voice_engine
 from brand_engine import BrandProfileManager
+from drive_engine import DriveUploader
 from grading_engine import CompositionGrader, ConsistencyGrader, ImageGrader, MusicGrader, VoiceoverGrader
 from image_engine import ASPECT_RATIO_MAP, NATIVE_RESOLUTION_MAP, create_image_engine
 from stock_engine import StockVideoEngine
@@ -43,6 +44,7 @@ _image_grader = ImageGrader()
 _music_grader = MusicGrader()
 _consistency_grader = ConsistencyGrader()
 _stock_engine = StockVideoEngine()
+_drive_uploader = DriveUploader()
 _active_brand_profile: dict | None = None
 
 
@@ -1745,11 +1747,13 @@ def export_video(
     description: Annotated[str, "Video description for metadata"] = "",
     hashtags: Annotated[str, "Comma-separated hashtags for companion metadata file"] = "",
     caption: Annotated[str, "Ready-to-paste social media caption"] = "",
+    auto_upload: Annotated[bool, "If true and Google Drive is configured, upload the export to Drive and record the file ID in project.json"] = False,
 ) -> str:
     """Export video for a platform with correct resolution, codec, and bitrate.
 
     Generates a companion .meta.json file alongside each export with title,
     description, hashtags, caption, and platform info. Saves to project exports/ directory.
+    When auto_upload is true and Drive is configured, each export is uploaded into a per-project subfolder.
     """
     # Determine output directory and project_id from video path
     video_p = Path(video_path)
@@ -1776,16 +1780,19 @@ def export_video(
         results = _video_exporter.export_all(video_path, output_dir, quality)
         elapsed = time.monotonic() - start_time
         _progress(f"Export complete in {elapsed:.1f}s")
-        # Write metadata for each platform export
         for r in results:
             if "error" not in r:
                 _write_export_metadata(r, title, description, hashtags, caption)
+                if auto_upload:
+                    _auto_upload_export(r, project_id)
         return json.dumps(results)
     else:
         result = _video_exporter.export(video_path, platform, output_dir, quality)
         elapsed = time.monotonic() - start_time
         _progress(f"Export complete in {elapsed:.1f}s")
         _write_export_metadata(result, title, description, hashtags, caption)
+        if auto_upload and "error" not in result:
+            _auto_upload_export(result, project_id)
         return json.dumps(result)
 
 
@@ -2332,6 +2339,111 @@ def import_video_clip(
     })
 
 
+# ── Google Drive Tools ──────────────────────────────────────────────────────
+def _resolve_drive_folder(project_id: str | None, folder_id: str | None) -> str:
+    """Resolve the destination folder: explicit arg > per-project subfolder under default > default."""
+    if folder_id:
+        return folder_id
+    default = _drive_uploader.default_folder_id
+    if not default:
+        raise RuntimeError(
+            "No Drive folder configured. Pass folder_id or set DRIVE_OUTPUT_FOLDER_ID in .env."
+        )
+    if project_id:
+        return _drive_uploader.ensure_subfolder(default, project_id)
+    return default
+
+
+def _auto_upload_export(export_result: dict, project_id: str | None) -> None:
+    """Upload an export to Drive and record the result on the export dict + project.json."""
+    export_path = export_result.get("path")
+    if not export_path:
+        return
+    if not _drive_uploader.is_configured:
+        export_result["drive_error"] = (
+            _drive_uploader.load_error or "Drive not configured (GOOGLE_SERVICE_ACCOUNT_JSON unset)"
+        )
+        return
+    try:
+        folder_id = _resolve_drive_folder(project_id, None)
+        _progress(f"Uploading {Path(export_path).name} to Drive...")
+        up = _drive_uploader.upload(export_path, folder_id=folder_id)
+        export_result["drive"] = up
+        if project_id:
+            try:
+                meta = _load_project_json(project_id)
+                uploads = meta.setdefault("drive_uploads", [])
+                uploads.append({
+                    "local_path": export_path,
+                    "platform": export_result.get("platform"),
+                    "file_id": up["file_id"],
+                    "view_url": up["view_url"],
+                    "uploaded_at": datetime.now(timezone.utc).isoformat(),
+                })
+                _save_project_json(project_id, meta)
+            except Exception:
+                pass
+        _progress(f"Drive upload complete: {up['view_url']}")
+    except Exception as e:
+        export_result["drive_error"] = str(e)
+        _progress(f"Drive upload failed: {e}")
+
+
+@mcp.tool(
+    name="upload_to_drive",
+    description="Upload a local file (typically an exported video) to Google Drive via the configured service account.",
+)
+def upload_to_drive(
+    file_path: Annotated[str, "Absolute or project-relative path to the local file to upload"],
+    folder_id: Annotated[str, "Target Drive folder ID (overrides DRIVE_OUTPUT_FOLDER_ID)"] = "",
+    name: Annotated[str, "Optional filename for the uploaded copy (defaults to the local filename)"] = "",
+    project_id: Annotated[str, "Optional project ID — upload into a same-named subfolder under the default folder and record in project.json"] = "",
+) -> str:
+    """Upload a local file to Google Drive. Returns file_id, view_url, size."""
+    if not _drive_uploader.is_configured:
+        return json.dumps({
+            "error": _drive_uploader.load_error
+            or "Drive not configured. Set GOOGLE_SERVICE_ACCOUNT_JSON in .env and share the target folder with the service account.",
+        })
+    try:
+        target_folder = _resolve_drive_folder(project_id or None, folder_id or None)
+        up = _drive_uploader.upload(file_path, folder_id=target_folder, name=name or None)
+    except FileNotFoundError as e:
+        return json.dumps({"error": str(e)})
+    except Exception as e:
+        return json.dumps({"error": f"Drive upload failed: {e}"})
+
+    if project_id:
+        try:
+            meta = _load_project_json(project_id)
+            uploads = meta.setdefault("drive_uploads", [])
+            uploads.append({
+                "local_path": file_path,
+                "file_id": up["file_id"],
+                "view_url": up["view_url"],
+                "uploaded_at": datetime.now(timezone.utc).isoformat(),
+            })
+            _save_project_json(project_id, meta)
+        except Exception:
+            pass
+    return json.dumps(up)
+
+
+@mcp.tool(
+    name="list_drive_uploads",
+    description="List Drive uploads recorded for a project (from project.json).",
+)
+def list_drive_uploads(
+    project_id: Annotated[str, "The project ID"],
+) -> str:
+    """Return recorded Drive uploads for the project."""
+    try:
+        meta = _load_project_json(project_id)
+    except FileNotFoundError:
+        return json.dumps({"error": f"Project {project_id} not found"})
+    return json.dumps({"uploads": meta.get("drive_uploads", [])})
+
+
 # ── Resources ───────────────────────────────────────────────────────────────
 @mcp.resource("info://server")
 def server_info() -> str:
@@ -2611,6 +2723,23 @@ def brand_profile_config() -> str:
     if _active_brand_profile:
         return json.dumps(_active_brand_profile)
     return json.dumps({"status": "no_active_brand_profile", "hint": "Use load_brand_profile tool to load one."})
+
+
+@mcp.resource("config://drive")
+def drive_config() -> str:
+    """Return Google Drive upload configuration status."""
+    if not _drive_uploader.is_configured:
+        return json.dumps({
+            "configured": False,
+            "error": _drive_uploader.load_error,
+            "hint": "Set GOOGLE_SERVICE_ACCOUNT_JSON (path to service account key) and DRIVE_OUTPUT_FOLDER_ID in .env. Share the target folder with the service account's client_email as Editor.",
+        })
+    return json.dumps({
+        "configured": True,
+        "service_account_email": _drive_uploader.service_account_email,
+        "default_folder_id": _drive_uploader.default_folder_id,
+        "auto_upload_note": "Pass auto_upload=true to export_video, or call upload_to_drive directly. Per-project subfolders are created automatically when project_id is supplied.",
+    })
 
 
 @mcp.resource("config://ad-templates")
@@ -3089,12 +3218,21 @@ Ask the user which platform(s) to export for:
 - Report results in a table format showing platform, resolution, file size, and path
 - Offer to export captions (SRT/VTT) using the export_captions tool
 
+STEP 14.5 — DELIVER TO GOOGLE DRIVE (when configured)
+- Read config://drive. If configured=true, this is a routine server-side delivery step.
+- Pass auto_upload=true to export_video so each platform export is pushed into a per-project subfolder
+  of DRIVE_OUTPUT_FOLDER_ID. The response will include drive.file_id and drive.view_url on each result.
+- If Drive is not configured or the user asks to skip, omit auto_upload. If an ad-hoc upload is needed
+  later (e.g. re-uploading an edited file), call upload_to_drive directly with the project_id.
+- On drive_error in the response, surface the error to the user — do not silently ignore it.
+
 STEP 15 — DELIVER
 Present the final summary to the user:
 - Project name and ID
 - Platform and duration
 - Number of scenes, voiceover voice, music mood
 - Export file paths, sizes, and metadata file locations
+- Drive view URLs (when auto_upload was used)
 - Offer to make changes or create another ad
 
 ═══════════════════════════════════════════════════

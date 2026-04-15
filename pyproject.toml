@@ -35,6 +35,9 @@ dependencies = [
     # ── Quality gates (image grading + music analysis) ──
     "open-clip-torch>=2.24.0",
     "librosa>=0.10.0",
+    # ── Google Drive upload (optional server-side delivery) ──
+    "google-api-python-client>=2.130.0",
+    "google-auth>=2.29.0",
 ]
 
 [project.optional-dependencies]
