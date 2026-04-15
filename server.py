@@ -16,7 +16,7 @@ from typing import Annotated
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 
-from audio_engine import ElevenLabsVoiceEngine, MusicEngine, OpenAIVoiceEngine, create_voice_engine
+from audio_engine import MusicEngine, OpenAIVoiceEngine, ReplicateVoiceEngine, create_voice_engine
 from brand_engine import BrandProfileManager
 from grading_engine import CompositionGrader, ConsistencyGrader, ImageGrader, MusicGrader, VoiceoverGrader
 from image_engine import ASPECT_RATIO_MAP, NATIVE_RESOLUTION_MAP, create_image_engine
@@ -32,7 +32,7 @@ PROJECTS_DIR = Path("projects")
 
 # ── Singleton Engines ──────────────────────────────────────────────────────
 _image_engine = create_image_engine()
-_voice_engine: OpenAIVoiceEngine | ElevenLabsVoiceEngine | None = None
+_voice_engine: OpenAIVoiceEngine | ReplicateVoiceEngine | None = None
 _music_engine = MusicEngine()
 _video_composer = VideoComposer()
 _video_exporter = VideoExporter()
@@ -46,7 +46,7 @@ _stock_engine = StockVideoEngine()
 _active_brand_profile: dict | None = None
 
 
-def _get_voice_engine() -> OpenAIVoiceEngine | ElevenLabsVoiceEngine:
+def _get_voice_engine() -> OpenAIVoiceEngine | ReplicateVoiceEngine:
     """Get or create the voice engine singleton. Raises RuntimeError if no voice API key is set."""
     global _voice_engine
     if _voice_engine is None:
@@ -1099,74 +1099,61 @@ def use_stock_video(
 # ── Voice & Audio Tools ────────────────────────────────────────────────────
 @mcp.tool(
     name="generate_voiceover",
-    description="Generate a voiceover audio file from text. Uses ElevenLabs (premium) if available, otherwise OpenAI TTS. Set language for non-English voiceover.",
+    description="Generate a voiceover audio file from text. Uses Replicate (minimax/speech-02-hd, premium multilingual) if REPLICATE_API_TOKEN is set, otherwise OpenAI TTS. Set language for non-English voiceover.",
 )
 def generate_voiceover(
     project_id: Annotated[str, "The project ID"],
     text: Annotated[str, "The text to convert to speech"],
-    voice: Annotated[str, "Voice name or ID. OpenAI: alloy, ash, ballad, coral, echo, fable, onyx, nova, sage, shimmer. ElevenLabs: Rachel, Adam, Antoni, Elli, Sarah, or any voice_id"] = "auto",
-    model: Annotated[str, "TTS model. OpenAI: tts-1, tts-1-hd. ElevenLabs: eleven_multilingual_v2, eleven_turbo_v2"] = "auto",
-    speed: Annotated[float, "Speech speed multiplier (0.5-2.0). OpenAI only."] = 1.0,
-    voice_backend: Annotated[str, "Force a backend: 'elevenlabs', 'openai', or 'auto' (use best available)"] = "auto",
-    stability: Annotated[float, "ElevenLabs only: voice stability 0.0-1.0. Lower = more expressive. Default 0.35 (0.50 for Arabic)"] = 0.0,
-    similarity_boost: Annotated[float, "ElevenLabs only: voice similarity 0.0-1.0. Default 0.75"] = 0.75,
-    style: Annotated[float, "ElevenLabs only: style exaggeration 0.0-1.0. Default 0.45"] = 0.45,
+    voice: Annotated[str, "Voice name or ID. OpenAI: alloy, ash, ballad, coral, echo, fable, onyx, nova, sage, shimmer. Replicate: Friendly_Person, Wise_Woman, Deep_Voice_Man, Calm_Woman, Inspirational_girl, Elegant_Man, Imposing_Manner, Lively_Girl, Patient_Man, Casual_Guy"] = "auto",
+    model: Annotated[str, "TTS model. OpenAI: tts-1, tts-1-hd. Replicate: minimax/speech-02-hd (default), minimax/speech-02-turbo (faster/cheaper)"] = "auto",
+    speed: Annotated[float, "Speech speed multiplier (0.5-2.0)."] = 1.0,
+    voice_backend: Annotated[str, "Force a backend: 'replicate', 'openai', or 'auto' (use best available)"] = "auto",
+    emotion: Annotated[str, "Replicate only: auto, neutral, happy, sad, angry, fearful, disgusted, surprised"] = "auto",
+    pitch: Annotated[int, "Replicate only: pitch shift in semitones (-12 to 12). Default 0."] = 0,
+    volume: Annotated[float, "Replicate only: output volume (0-10). Default 1.0."] = 1.0,
+    language_boost: Annotated[str, "Replicate only: language hint (e.g. 'English', 'Arabic', 'Automatic'). Derived from `language` when left as 'auto'."] = "auto",
     language: Annotated[str, "Language code: en, ar, es, fr, de, ja, ko, zh, hi, pt. Affects voice selection, model, and subtitle rendering."] = "en",
 ) -> str:
     """Generate a full voiceover from text and save to the project directory."""
-    from audio_engine import LANGUAGE_STABILITY_OVERRIDES, LANGUAGE_VOICE_MAP_ELEVENLABS, LANGUAGE_VOICE_MAP_OPENAI
+    from audio_engine import LANGUAGE_BOOST_MAP_REPLICATE, LANGUAGE_VOICE_MAP_OPENAI, LANGUAGE_VOICE_MAP_REPLICATE
 
     try:
         engine = _get_voice_engine()
     except RuntimeError as e:
         return json.dumps({"error": str(e)})
 
-    is_elevenlabs = isinstance(engine, ElevenLabsVoiceEngine)
+    is_replicate = isinstance(engine, ReplicateVoiceEngine)
 
     # Handle backend override
-    if voice_backend == "openai" and is_elevenlabs:
+    if voice_backend == "openai" and is_replicate:
         try:
             engine = OpenAIVoiceEngine()
-            is_elevenlabs = False
+            is_replicate = False
         except RuntimeError as e:
             return json.dumps({"error": f"OpenAI backend requested but: {e}"})
-    elif voice_backend == "elevenlabs" and not is_elevenlabs:
+    elif voice_backend == "replicate" and not is_replicate:
         try:
-            engine = ElevenLabsVoiceEngine()
-            is_elevenlabs = True
+            engine = ReplicateVoiceEngine()
+            is_replicate = True
         except RuntimeError as e:
-            return json.dumps({"error": f"ElevenLabs backend requested but: {e}"})
+            return json.dumps({"error": f"Replicate backend requested but: {e}"})
 
     # Set defaults based on backend and language
     if voice == "auto":
-        if is_elevenlabs:
-            voice = LANGUAGE_VOICE_MAP_ELEVENLABS.get(language, "Rachel")
+        if is_replicate:
+            voice = LANGUAGE_VOICE_MAP_REPLICATE.get(language, "Friendly_Person")
         else:
             voice = LANGUAGE_VOICE_MAP_OPENAI.get(language, "alloy")
     if model == "auto":
-        if is_elevenlabs:
-            # Non-English requires multilingual model
-            if language != "en":
-                model = "eleven_multilingual_v2"
-            else:
-                model = "eleven_multilingual_v2"
-        else:
-            model = "tts-1"
-
-    # For non-English ElevenLabs, force multilingual model (monolingual only supports English)
-    if is_elevenlabs and language != "en" and model in ("eleven_monolingual_v1", "eleven_turbo_v2"):
-        logger.info("Forcing eleven_multilingual_v2 for non-English language '%s'", language)
-        model = "eleven_multilingual_v2"
-
-    # Apply language-specific stability override if user didn't explicitly set it
-    if stability == 0.0:
-        stability = LANGUAGE_STABILITY_OVERRIDES.get(language, 0.35)
+        model = ReplicateVoiceEngine.MODEL_ID if is_replicate else "tts-1"
+    if language_boost == "auto":
+        language_boost = LANGUAGE_BOOST_MAP_REPLICATE.get(language, "Automatic")
 
     # Validate model
-    if is_elevenlabs:
-        valid_models = ("eleven_multilingual_v2", "eleven_turbo_v2", "eleven_multilingual_v1", "eleven_monolingual_v1")
+    if is_replicate:
+        valid_models = ("minimax/speech-02-hd", "minimax/speech-02-turbo")
         if model not in valid_models:
-            return json.dumps({"error": f"Invalid ElevenLabs model '{model}'. Use: {', '.join(valid_models)}"})
+            return json.dumps({"error": f"Invalid Replicate model '{model}'. Use: {', '.join(valid_models)}"})
     else:
         if model not in ("tts-1", "tts-1-hd"):
             return json.dumps({"error": f"Invalid OpenAI model '{model}'. Use 'tts-1' or 'tts-1-hd'."})
@@ -1174,8 +1161,8 @@ def generate_voiceover(
     # Check cache
     cache_key = "voiceover"
     cache_parts = [text, voice, model, str(speed), language]
-    if is_elevenlabs:
-        cache_parts.extend([str(stability), str(similarity_boost), str(style)])
+    if is_replicate:
+        cache_parts.extend([emotion, str(pitch), str(volume), language_boost])
     input_hash = _asset_hash(*cache_parts)
     cached = _check_cache(project_id, cache_key, input_hash)
     if cached:
@@ -1186,7 +1173,7 @@ def generate_voiceover(
         return json.dumps({
             "audio_path": cached, "duration_seconds": dur,
             "voice": voice, "model": model, "language": language,
-            "backend": "elevenlabs" if is_elevenlabs else "openai",
+            "backend": "replicate" if is_replicate else "openai",
             "word_timestamps": timestamps, "cached": True,
         })
 
@@ -1194,21 +1181,21 @@ def generate_voiceover(
     audio_dir.mkdir(parents=True, exist_ok=True)
     output_path = audio_dir / "voiceover.wav"
 
-    backend_label = "ElevenLabs" if is_elevenlabs else "OpenAI"
+    backend_label = "Replicate" if is_replicate else "OpenAI"
     _progress(f"Generating voiceover ({backend_label}, {model}, voice: {voice}, lang: {language})...")
 
-    if is_elevenlabs:
+    if is_replicate:
         result = engine.synthesize(
             text, str(output_path), voice=voice, model=model,
-            speed=speed, stability=stability,
-            similarity_boost=similarity_boost, style=style,
+            speed=speed, emotion=emotion, pitch=pitch,
+            volume=volume, language_boost=language_boost,
         )
     else:
         result = engine.synthesize(text, str(output_path), voice=voice, model=model, speed=speed)
 
     _progress(f"Voiceover generated: {result['duration_seconds']}s")
 
-    # Get word timestamps (ElevenLabs uses its own alignment; OpenAI uses Whisper)
+    # Word timestamps: both backends defer to the Whisper / proportional chain.
     timestamps = engine.get_word_timestamps(str(output_path), text, result["duration_seconds"], language=language)
     ts_path = audio_dir / "voiceover_timestamps.json"
     ts_path.write_text(json.dumps(timestamps, indent=2))
@@ -1221,14 +1208,14 @@ def generate_voiceover(
     _save_project_json(project_id, meta)
 
     result["word_timestamps"] = timestamps
-    result["backend"] = "elevenlabs" if is_elevenlabs else "openai"
+    result["backend"] = "replicate" if is_replicate else "openai"
     result["language"] = language
     return json.dumps(result)
 
 
 @mcp.tool(
     name="generate_scene_voiceover",
-    description="Generate a voiceover for a single scene. Uses ElevenLabs (premium) if available, otherwise OpenAI TTS.",
+    description="Generate a voiceover for a single scene. Uses Replicate (minimax/speech-02-hd, premium) if available, otherwise OpenAI TTS.",
 )
 def generate_scene_voiceover(
     project_id: Annotated[str, "The project ID"],
@@ -1236,63 +1223,60 @@ def generate_scene_voiceover(
     text: Annotated[str, "The voiceover text for this scene"],
     voice: Annotated[str, "Voice name or ID"] = "auto",
     model: Annotated[str, "TTS model"] = "auto",
-    speed: Annotated[float, "Speech speed multiplier (0.5-2.0). OpenAI only."] = 1.0,
-    stability: Annotated[float, "ElevenLabs only: voice stability 0.0-1.0"] = 0.0,
-    similarity_boost: Annotated[float, "ElevenLabs only: voice similarity 0.0-1.0"] = 0.75,
-    style: Annotated[float, "ElevenLabs only: style exaggeration 0.0-1.0"] = 0.45,
+    speed: Annotated[float, "Speech speed multiplier (0.5-2.0)."] = 1.0,
+    emotion: Annotated[str, "Replicate only: auto, neutral, happy, sad, angry, fearful, disgusted, surprised"] = "auto",
+    pitch: Annotated[int, "Replicate only: pitch shift in semitones (-12 to 12)"] = 0,
+    volume: Annotated[float, "Replicate only: output volume (0-10)"] = 1.0,
+    language_boost: Annotated[str, "Replicate only: language hint ('English', 'Arabic', 'Automatic'). Auto-derived from `language` when 'auto'."] = "auto",
     language: Annotated[str, "Language code: en, ar, es, fr, de, ja, ko, zh, hi, pt"] = "en",
 ) -> str:
     """Generate voiceover for a single scene and save to the project directory."""
-    from audio_engine import LANGUAGE_STABILITY_OVERRIDES, LANGUAGE_VOICE_MAP_ELEVENLABS, LANGUAGE_VOICE_MAP_OPENAI
+    from audio_engine import LANGUAGE_BOOST_MAP_REPLICATE, LANGUAGE_VOICE_MAP_OPENAI, LANGUAGE_VOICE_MAP_REPLICATE
 
     try:
         engine = _get_voice_engine()
     except RuntimeError as e:
         return json.dumps({"error": str(e)})
 
-    is_elevenlabs = isinstance(engine, ElevenLabsVoiceEngine)
+    is_replicate = isinstance(engine, ReplicateVoiceEngine)
 
     if voice == "auto":
-        if is_elevenlabs:
-            voice = LANGUAGE_VOICE_MAP_ELEVENLABS.get(language, "Rachel")
+        if is_replicate:
+            voice = LANGUAGE_VOICE_MAP_REPLICATE.get(language, "Friendly_Person")
         else:
             voice = LANGUAGE_VOICE_MAP_OPENAI.get(language, "alloy")
     if model == "auto":
-        model = "eleven_multilingual_v2" if is_elevenlabs else "tts-1"
+        model = ReplicateVoiceEngine.MODEL_ID if is_replicate else "tts-1"
+    if language_boost == "auto":
+        language_boost = LANGUAGE_BOOST_MAP_REPLICATE.get(language, "Automatic")
 
-    # Force multilingual model for non-English
-    if is_elevenlabs and language != "en" and model in ("eleven_monolingual_v1", "eleven_turbo_v2"):
-        model = "eleven_multilingual_v2"
-
-    # Apply language-specific stability override
-    if stability == 0.0:
-        stability = LANGUAGE_STABILITY_OVERRIDES.get(language, 0.35)
-
-    if not is_elevenlabs and model not in ("tts-1", "tts-1-hd"):
-        return json.dumps({"error": f"Invalid model '{model}'. Use 'tts-1' or 'tts-1-hd'."})
+    if is_replicate and model not in ("minimax/speech-02-hd", "minimax/speech-02-turbo"):
+        return json.dumps({"error": f"Invalid Replicate model '{model}'. Use 'minimax/speech-02-hd' or 'minimax/speech-02-turbo'."})
+    if not is_replicate and model not in ("tts-1", "tts-1-hd"):
+        return json.dumps({"error": f"Invalid OpenAI model '{model}'. Use 'tts-1' or 'tts-1-hd'."})
 
     audio_dir = _project_path(project_id) / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     output_path = audio_dir / f"scene_{scene_index:02d}_voiceover.wav"
 
-    if is_elevenlabs:
+    if is_replicate:
         result = engine.synthesize(
             text, str(output_path), voice=voice, model=model,
-            speed=speed, stability=stability,
-            similarity_boost=similarity_boost, style=style,
+            speed=speed, emotion=emotion, pitch=pitch,
+            volume=volume, language_boost=language_boost,
         )
     else:
         result = engine.synthesize(text, str(output_path), voice=voice, model=model, speed=speed)
 
     result["scene_index"] = scene_index
-    result["backend"] = "elevenlabs" if is_elevenlabs else "openai"
+    result["backend"] = "replicate" if is_replicate else "openai"
     result["language"] = language
     return json.dumps(result)
 
 
 @mcp.tool(
     name="list_voices",
-    description="List all available TTS voices with descriptions. Shows ElevenLabs voices if available, otherwise OpenAI. Filter by language to see voices that support a specific language.",
+    description="List all available TTS voices with descriptions. Shows Replicate (minimax) voices if available, otherwise OpenAI. Filter by language to see voices that support a specific language.",
 )
 def list_voices(
     language: Annotated[str, "Optional language code to filter voices (e.g. 'ar', 'en', 'es'). Leave empty for all voices."] = "",
@@ -1308,14 +1292,14 @@ def list_voices(
         voices = openai_engine.list_voices(language=lang_filter)
         return json.dumps([{**v, "backend": "openai"} for v in voices])
 
-    if isinstance(engine, ElevenLabsVoiceEngine):
+    if isinstance(engine, ReplicateVoiceEngine):
         voices = engine.list_voices(language=lang_filter)
         # Also include OpenAI voices if that key is available
         if os.getenv("OPENAI_API_KEY"):
             openai_engine = OpenAIVoiceEngine.__new__(OpenAIVoiceEngine)
             openai_voices = [{**v, "backend": "openai"} for v in openai_engine.list_voices(language=lang_filter)]
-            return json.dumps({"active_backend": "elevenlabs", "elevenlabs": voices, "openai": openai_voices})
-        return json.dumps({"active_backend": "elevenlabs", "elevenlabs": voices})
+            return json.dumps({"active_backend": "replicate", "replicate": voices, "openai": openai_voices})
+        return json.dumps({"active_backend": "replicate", "replicate": voices})
     else:
         voices = engine.list_voices(language=lang_filter)
         return json.dumps({"active_backend": "openai", "openai": [{**v, "backend": "openai"} for v in voices]})
@@ -2492,33 +2476,44 @@ def voices_config() -> str:
         },
     }
 
-    elevenlabs_config = None
-    if os.getenv("ELEVENLABS_API_KEY"):
-        elevenlabs_config = {
-            "provider": "ElevenLabs (premium)",
+    replicate_config = None
+    if os.getenv("REPLICATE_API_TOKEN"):
+        replicate_config = {
+            "provider": "Replicate (minimax/speech-02-hd, premium multilingual)",
             "models": {
-                "eleven_multilingual_v2": "Most natural, multilingual, recommended",
-                "eleven_turbo_v2": "Low latency, English-optimized",
+                "minimax/speech-02-hd": "Highest-quality multilingual (Arabic, Chinese, etc). Recommended.",
+                "minimax/speech-02-turbo": "Lower latency and cost, slightly reduced quality.",
             },
-            "recommended_voices": ElevenLabsVoiceEngine.RECOMMENDED_VOICES,
+            "recommended_voices": ReplicateVoiceEngine.RECOMMENDED_VOICES,
             "voice_settings": {
-                "stability": {"range": "0.0-1.0", "default": 0.35, "tip": "Lower = more expressive. 0.3-0.4 best for ads"},
-                "similarity_boost": {"range": "0.0-1.0", "default": 0.75, "tip": "Higher = closer to original voice"},
-                "style": {"range": "0.0-1.0", "default": 0.45, "tip": "Higher = more dramatic delivery"},
+                "emotion": {
+                    "values": list(ReplicateVoiceEngine.VALID_EMOTIONS),
+                    "default": "auto",
+                    "tip": "'auto' lets the model infer; pick a mood explicitly for dramatic ads.",
+                },
+                "pitch": {"range": "-12 to 12", "default": 0, "tip": "Semitones. Use sparingly — affects naturalness."},
+                "volume": {"range": "0-10", "default": 1.0, "tip": "1.0 is loudness-matched. Increase for punchier delivery."},
+                "speed": {"range": "0.5-2.0", "default": 1.0, "tip": "0.9-1.1 keeps prosody natural for ads."},
+                "language_boost": {
+                    "examples": ["English", "Arabic", "Chinese", "Spanish", "Hindi", "Automatic"],
+                    "default": "Automatic",
+                    "tip": "Set explicitly for non-English copy to improve pronunciation.",
+                },
             },
             "recommendations": {
-                "energetic_ad": ["Antoni", "Adam"],
-                "professional_ad": ["Rachel", "Adam"],
-                "friendly_ad": ["Elli", "Sarah"],
-                "calm_luxury_ad": ["Sarah", "Rachel"],
-                "young_social_ad": ["Elli", "Antoni"],
+                "energetic_ad": ["Lively_Girl", "Inspirational_girl"],
+                "professional_ad": ["Wise_Woman", "Deep_Voice_Man"],
+                "friendly_ad": ["Friendly_Person", "Casual_Guy"],
+                "calm_luxury_ad": ["Calm_Woman", "Elegant_Man"],
+                "young_social_ad": ["Inspirational_girl", "Lively_Girl"],
+                "dramatic_ad": ["Imposing_Manner", "Deep_Voice_Man"],
             },
         }
 
-    active_backend = "elevenlabs" if elevenlabs_config else "openai"
+    active_backend = "replicate" if replicate_config else "openai"
     result = {"active_backend": active_backend, "openai": openai_config}
-    if elevenlabs_config:
-        result["elevenlabs"] = elevenlabs_config
+    if replicate_config:
+        result["replicate"] = replicate_config
     return json.dumps(result)
 
 
@@ -2586,13 +2581,13 @@ def pricing_config() -> str:
         "voiceover": {
             "openai_tts_1": {"cost_per_1k_chars": 0.015, "note": "Fast, good quality"},
             "openai_tts_1_hd": {"cost_per_1k_chars": 0.030, "note": "Highest quality"},
-            "elevenlabs": {"cost_per_1k_chars": 0.30, "note": "Premium, ultra-natural voices"},
+            "replicate_minimax_speech_02_hd": {"cost_per_minute": 0.10, "note": "Premium multilingual — Arabic, Chinese, Hindi, etc."},
+            "replicate_minimax_speech_02_turbo": {"cost_per_minute": 0.05, "note": "Faster/cheaper minimax variant"},
             "typical_15s_ad_openai": {"estimated_cost": 0.005, "note": "~200 chars, OpenAI tts-1"},
-            "typical_15s_ad_elevenlabs": {"estimated_cost": 0.06, "note": "~200 chars, ElevenLabs"},
+            "typical_15s_ad_replicate": {"estimated_cost": 0.025, "note": "~15s, minimax/speech-02-hd"},
         },
         "transcription": {
-            "openai_whisper": {"cost_per_minute": 0.006, "note": "For word-level timestamps"},
-            "elevenlabs_alignment": {"cost_per_request": 0.0, "note": "Included with ElevenLabs generation"},
+            "openai_whisper": {"cost_per_minute": 0.006, "note": "Used for word-level timestamps (both backends)"},
         },
         "music": {
             "freesound": {"cost_per_track": 0.0, "note": "Free API, requires key"},
@@ -2627,102 +2622,102 @@ def languages_config() -> str:
             "name": "English",
             "rtl": False,
             "font": "default",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Rachel", "Adam", "Antoni", "Elli", "Sarah"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Friendly_Person", "Wise_Woman", "Deep_Voice_Man", "Inspirational_girl"],
+            "language_boost": "English",
             "openai_voice": "alloy",
             "whisper_code": "en",
-            "stability_override": None,
         },
         "ar": {
             "name": "Arabic",
             "rtl": True,
             "font": "NotoSansArabic-Bold.ttf",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Adam", "Rachel", "Antoni"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Deep_Voice_Man", "Imposing_Manner", "Wise_Woman"],
+            "language_boost": "Arabic",
             "openai_voice": "onyx",
             "whisper_code": "ar",
-            "stability_override": 0.50,
-            "note": "ElevenLabs with eleven_multilingual_v2 strongly recommended for Arabic. Arabic text overlays and subtitles use arabic-reshaper + python-bidi for correct rendering.",
+            "note": "Replicate minimax/speech-02-hd with language_boost='Arabic' is strongly recommended for Arabic. Arabic text overlays and subtitles use arabic-reshaper + python-bidi for correct rendering.",
         },
         "es": {
             "name": "Spanish",
             "rtl": False,
             "font": "default",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Rachel", "Antoni"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Calm_Woman", "Friendly_Person", "Elegant_Man"],
+            "language_boost": "Spanish",
             "openai_voice": "nova",
             "whisper_code": "es",
-            "stability_override": None,
         },
         "fr": {
             "name": "French",
             "rtl": False,
             "font": "default",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Rachel", "Adam"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Elegant_Man", "Calm_Woman", "Wise_Woman"],
+            "language_boost": "French",
             "openai_voice": "coral",
             "whisper_code": "fr",
-            "stability_override": None,
         },
         "de": {
             "name": "German",
             "rtl": False,
             "font": "default",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Adam", "Rachel"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Imposing_Manner", "Deep_Voice_Man", "Wise_Woman"],
+            "language_boost": "German",
             "openai_voice": "onyx",
             "whisper_code": "de",
-            "stability_override": None,
         },
         "ja": {
             "name": "Japanese",
             "rtl": False,
             "font": "default",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Rachel", "Sarah"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Lively_Girl", "Wise_Woman", "Inspirational_girl"],
+            "language_boost": "Japanese",
             "openai_voice": "nova",
             "whisper_code": "ja",
-            "stability_override": None,
         },
         "ko": {
             "name": "Korean",
             "rtl": False,
             "font": "default",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Rachel", "Sarah"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Lively_Girl", "Wise_Woman", "Calm_Woman"],
+            "language_boost": "Korean",
             "openai_voice": "nova",
             "whisper_code": "ko",
-            "stability_override": None,
         },
         "zh": {
             "name": "Chinese",
             "rtl": False,
             "font": "default",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Rachel", "Sarah"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Wise_Woman", "Lively_Girl", "Calm_Woman"],
+            "language_boost": "Chinese",
             "openai_voice": "nova",
             "whisper_code": "zh",
-            "stability_override": None,
         },
         "hi": {
             "name": "Hindi",
             "rtl": False,
             "font": "default",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Adam", "Rachel"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Patient_Man", "Deep_Voice_Man", "Wise_Woman"],
+            "language_boost": "Hindi",
             "openai_voice": "echo",
             "whisper_code": "hi",
-            "stability_override": None,
         },
         "pt": {
             "name": "Portuguese",
             "rtl": False,
             "font": "default",
-            "elevenlabs_model": "eleven_multilingual_v2",
-            "elevenlabs_voices": ["Antoni", "Rachel"],
+            "replicate_model": "minimax/speech-02-hd",
+            "replicate_voices": ["Casual_Guy", "Friendly_Person", "Calm_Woman"],
+            "language_boost": "Portuguese",
             "openai_voice": "fable",
             "whisper_code": "pt",
-            "stability_override": None,
         },
     })
 

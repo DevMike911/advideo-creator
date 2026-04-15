@@ -24,7 +24,7 @@ Claude: [writes script → grades 8.5/10 → generates images → voiceover → 
 
 - **AI Script Writing** — Claude writes structured ad scripts using 8 proven templates (PAS, Before/After, Testimonial, etc.), then self-grades on 6 marketing criteria and iterates until the script scores 8.0/10+
 - **Multi-Backend Image Generation** — Replicate Flux Schnell (~1-2s), HuggingFace Inference API (free), or local Stable Diffusion XL fallback. Native platform resolution (1080×1920 for TikTok/Reels)
-- **Voice Synthesis** — ElevenLabs (ultra-natural, multilingual) or OpenAI TTS with automatic word-level timestamps via Whisper
+- **Voice Synthesis** — Replicate `minimax/speech-02-hd` (premium multilingual — Arabic, Chinese, Hindi, etc.) or OpenAI TTS, with automatic word-level timestamps via Replicate `vaibhavs10/incredibly-fast-whisper` (OpenAI Whisper as fallback)
 - **Stock Video** — Pexels integration for real footage in establishing shots and lifestyle scenes
 - **5 Quality Gates** — Every generated asset is automatically graded (images, voiceover, music, cross-asset consistency, final composition) with retry on failure
 - **Video Composition** — Ken Burns effects, transitions, text overlays, audio ducking, subtitle burn-in
@@ -69,14 +69,13 @@ Edit `.env` and add your keys:
 # Required — powers the Claude orchestrator
 ANTHROPIC_API_KEY=sk-ant-...
 
-# Recommended — enables TTS voiceover + Whisper word timestamps
-OPENAI_API_KEY=sk-...
-
-# Optional — premium ultra-natural voices (becomes default when set)
-ELEVENLABS_API_KEY=sk_...
-
-# Optional — fast cloud image generation (~$0.003/image)
+# Strongly recommended — powers BOTH image gen (Flux Schnell, ~$0.003/image) and
+# premium multilingual voice (minimax/speech-02-hd, ~$0.10/min) + word timestamps
+# (vaibhavs10/incredibly-fast-whisper). Becomes the default voice backend when set.
 REPLICATE_API_TOKEN=r8_...
+
+# Optional — OpenAI TTS (fallback voice backend) + Whisper (fallback for timestamps)
+OPENAI_API_KEY=sk-...
 
 # Optional — free cloud image generation
 HF_API_TOKEN=hf_...
@@ -285,7 +284,7 @@ Full pipeline support for non-English ads:
 
 - **Arabic RTL rendering** — Pillow HarfBuzz backend with Noto Sans Arabic font, automatic text reshaping
 - **Per-language voice defaults** — Appropriate voice selection for each language
-- **ElevenLabs multilingual** — `eleven_multilingual_v2` for natural pronunciation, stability tuned per language (Arabic: 0.50)
+- **Replicate multilingual TTS** — `minimax/speech-02-hd` with `language_boost` auto-derived per language (e.g. `"Arabic"`, `"Chinese"`) for natural pronunciation
 - **Language-aware grading** — Per-language WPM ranges, Arabic text normalization for transcription comparison
 
 ```
@@ -302,7 +301,7 @@ advideo-creator/
 ├── server.py            # MCP server — 45 tools, 12 resources, 8 prompts
 ├── client.py            # Claude conversation loop + slash commands
 ├── image_engine.py      # Replicate / HuggingFace / local SDXL
-├── audio_engine.py      # ElevenLabs / OpenAI TTS + background music
+├── audio_engine.py      # Replicate (minimax) / OpenAI TTS + background music
 ├── video_engine.py      # Video composition (MoviePy) + export (FFmpeg)
 ├── stock_engine.py      # Pexels Video API integration
 ├── brand_engine.py      # Brand profile management
@@ -409,7 +408,7 @@ Add to your Claude Desktop config (`claude_desktop_config.json`):
 | `ANTHROPIC_API_KEY not found` | Create `.env` with your key (see `.env.example`) |
 | Image generation slow | Set `REPLICATE_API_TOKEN` or `HF_API_TOKEN` for cloud generation |
 | FFmpeg not found | Install FFmpeg (see Prerequisites) |
-| Voice generation fails | Set `OPENAI_API_KEY` or `ELEVENLABS_API_KEY` in `.env` |
+| Voice generation fails | Set `REPLICATE_API_TOKEN` or `OPENAI_API_KEY` in `.env` |
 | Stock video unavailable | Set `PEXELS_API_KEY` (free at [pexels.com/api](https://pexels.com/api)) |
 | Tool call failed | Use `/retry` to re-execute the last failed tool |
 | Cached assets stale | Run `/cache clear` to force regeneration |
@@ -425,7 +424,7 @@ Per ad (15s, 4 scenes):
 | Anthropic only (no images/voice) | ~$0.01 |
 | + OpenAI TTS voiceover | ~$0.02 |
 | + Replicate images | ~$0.03 |
-| + ElevenLabs voice | ~$0.10 |
+| + Replicate minimax voice | ~$0.04 |
 | Full pipeline (all premium) | ~$0.10–$0.15 |
 
 Claude shows cost estimates before each generation step.
@@ -452,4 +451,4 @@ MIT License — see [LICENSE](LICENSE) for details.
 
 ## Acknowledgments
 
-Built with [Anthropic Claude](https://anthropic.com), [Model Context Protocol](https://modelcontextprotocol.io/), [ElevenLabs](https://elevenlabs.io/), [Replicate](https://replicate.com/), [OpenAI](https://openai.com/), [Pexels](https://pexels.com/), and [FFmpeg](https://ffmpeg.org/).
+Built with [Anthropic Claude](https://anthropic.com), [Model Context Protocol](https://modelcontextprotocol.io/), [Replicate](https://replicate.com/) (minimax/speech-02-hd, incredibly-fast-whisper, Flux Schnell), [OpenAI](https://openai.com/), [Pexels](https://pexels.com/), and [FFmpeg](https://ffmpeg.org/).

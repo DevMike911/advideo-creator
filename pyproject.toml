@@ -19,10 +19,9 @@ dependencies = [
     "accelerate>=0.30.0",
     "Pillow>=10.0.0",
     "safetensors>=0.4.0",
-    # ── API backends (Replicate, OpenAI, ElevenLabs) ──
+    # ── API backends (Replicate for image + voice, OpenAI for TTS fallback + Whisper) ──
     "replicate>=1.0.0",
     "openai>=1.0.0",
-    "elevenlabs>=1.0.0",
     # ── Audio processing ──
     "pydub>=0.25.0",
     # ── Multilingual text rendering (Arabic RTL, bidi) ──

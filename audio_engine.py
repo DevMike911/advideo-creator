@@ -1,4 +1,4 @@
-"""Audio engines for voiceover (OpenAI TTS, ElevenLabs) and background music generation."""
+"""Audio engines for voiceover (OpenAI TTS, Replicate) and background music generation."""
 
 import json
 import logging
@@ -29,22 +29,30 @@ LANGUAGE_VOICE_MAP_OPENAI: dict[str, str] = {
     "pt": "fable",
 }
 
-LANGUAGE_VOICE_MAP_ELEVENLABS: dict[str, str] = {
-    "ar": "Adam",
-    "en": "Rachel",
-    "es": "Rachel",
-    "fr": "Rachel",
-    "de": "Adam",
-    "ja": "Rachel",
-    "ko": "Rachel",
-    "zh": "Rachel",
-    "hi": "Adam",
-    "pt": "Antoni",
+LANGUAGE_VOICE_MAP_REPLICATE: dict[str, str] = {
+    "ar": "Deep_Voice_Man",
+    "en": "Friendly_Person",
+    "es": "Calm_Woman",
+    "fr": "Elegant_Man",
+    "de": "Imposing_Manner",
+    "ja": "Lively_Girl",
+    "ko": "Lively_Girl",
+    "zh": "Wise_Woman",
+    "hi": "Patient_Man",
+    "pt": "Casual_Guy",
 }
 
-# ElevenLabs voice stability overrides per language (default is 0.35 for English)
-LANGUAGE_STABILITY_OVERRIDES: dict[str, float] = {
-    "ar": 0.50,
+LANGUAGE_BOOST_MAP_REPLICATE: dict[str, str] = {
+    "ar": "Arabic",
+    "en": "English",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh": "Chinese",
+    "hi": "Hindi",
+    "pt": "Portuguese",
 }
 
 
@@ -287,158 +295,202 @@ class OpenAIVoiceEngine:
         return voices
 
 
-# ── ElevenLabs Voice Engine ──────────────────────────────────────────────────
-class ElevenLabsVoiceEngine:
-    """Text-to-speech using ElevenLabs API — premium, ultra-natural voices."""
+# ── Replicate Voice Engine ───────────────────────────────────────────────────
+class ReplicateVoiceEngine:
+    """Text-to-speech via Replicate (minimax/speech-02-hd) — multilingual, production-grade voices."""
+
+    MODEL_ID = "minimax/speech-02-hd"
 
     RECOMMENDED_VOICES = [
         {
-            "voice_id": "pNInz6obpgDQGcFmaJgB",
-            "name": "Adam",
-            "description": "Deep, authoritative male narrator — great for professional ads",
+            "voice_id": "Friendly_Person",
+            "name": "Friendly Person",
+            "description": "Warm, approachable — default for English ads",
+            "category": "premade",
+            "gender": "neutral",
+            "use_case": "friendly_narrator",
+        },
+        {
+            "voice_id": "Wise_Woman",
+            "name": "Wise Woman",
+            "description": "Measured female narrator — informative and premium brands",
+            "category": "premade",
+            "gender": "female",
+            "use_case": "authoritative_female",
+        },
+        {
+            "voice_id": "Deep_Voice_Man",
+            "name": "Deep Voice Man",
+            "description": "Deep, authoritative male — professional ads, strong for Arabic",
             "category": "premade",
             "gender": "male",
             "use_case": "authoritative_narrator",
         },
         {
-            "voice_id": "EXAVITQu4vr4xnSDxMaL",
-            "name": "Sarah",
-            "description": "Soft, calm female — ideal for luxury and wellness brands",
+            "voice_id": "Calm_Woman",
+            "name": "Calm Woman",
+            "description": "Soft, calm female — luxury, wellness, beauty",
             "category": "premade",
             "gender": "female",
             "use_case": "calm_female",
         },
         {
-            "voice_id": "ErXwobaYiN019PkySvjV",
-            "name": "Antoni",
-            "description": "Young, energetic male — suits tech and lifestyle ads",
-            "category": "premade",
-            "gender": "male",
-            "use_case": "energetic_male",
-        },
-        {
-            "voice_id": "MF3mGyEYCl7XYWbV9V6O",
-            "name": "Elli",
-            "description": "Young, casual female — perfect for social media and Gen Z",
+            "voice_id": "Inspirational_girl",
+            "name": "Inspirational Girl",
+            "description": "Young, uplifting female — social and Gen Z energy",
             "category": "premade",
             "gender": "female",
             "use_case": "young_casual",
         },
         {
-            "voice_id": "21m00Tcm4TlvDq8ikWAM",
-            "name": "Rachel",
-            "description": "Clear, professional female — polished corporate and product ads",
+            "voice_id": "Elegant_Man",
+            "name": "Elegant Man",
+            "description": "Refined male — luxury, fashion, editorial",
+            "category": "premade",
+            "gender": "male",
+            "use_case": "luxury_male",
+        },
+        {
+            "voice_id": "Imposing_Manner",
+            "name": "Imposing Manner",
+            "description": "Commanding male — dramatic, cinematic trailers",
+            "category": "premade",
+            "gender": "male",
+            "use_case": "dramatic_male",
+        },
+        {
+            "voice_id": "Lively_Girl",
+            "name": "Lively Girl",
+            "description": "Energetic young female — upbeat and playful",
             "category": "premade",
             "gender": "female",
-            "use_case": "professional_female",
+            "use_case": "upbeat_female",
+        },
+        {
+            "voice_id": "Patient_Man",
+            "name": "Patient Man",
+            "description": "Calm, measured male — tutorials and explainers",
+            "category": "premade",
+            "gender": "male",
+            "use_case": "explainer_male",
+        },
+        {
+            "voice_id": "Casual_Guy",
+            "name": "Casual Guy",
+            "description": "Relaxed conversational male — lifestyle and social",
+            "category": "premade",
+            "gender": "male",
+            "use_case": "casual_male",
         },
     ]
 
+    VALID_EMOTIONS = ("auto", "neutral", "happy", "sad", "angry", "fearful", "disgusted", "surprised")
+
     def __init__(self) -> None:
-        """Initialize the ElevenLabs TTS client."""
-        self._api_key = os.getenv("ELEVENLABS_API_KEY")
+        """Initialize the Replicate client."""
+        self._api_key = os.getenv("REPLICATE_API_TOKEN")
         if not self._api_key:
             raise RuntimeError(
-                "ELEVENLABS_API_KEY not found in environment. "
-                "Set it in your .env file to enable ElevenLabs voice generation."
+                "REPLICATE_API_TOKEN not found in environment. "
+                "Set it in your .env file to enable Replicate voice generation."
             )
-        from elevenlabs.client import ElevenLabs
+        import replicate
 
-        self._client = ElevenLabs(api_key=self._api_key)
-        self._voice_cache: list[dict] | None = None
+        self._client = replicate.Client(api_token=self._api_key)
 
     def synthesize(
         self,
         text: str,
         output_path: str,
-        voice: str = "Rachel",
-        model: str = "eleven_multilingual_v2",
+        voice: str = "Friendly_Person",
+        model: str = MODEL_ID,
         speed: float = 1.0,
-        stability: float = 0.35,
-        similarity_boost: float = 0.75,
-        style: float = 0.45,
+        emotion: str = "auto",
+        pitch: int = 0,
+        volume: float = 1.0,
+        language_boost: str = "Automatic",
     ) -> dict:
         """Generate speech from text and save to file.
 
         Args:
             text: The text to convert to speech.
-            output_path: Where to save the audio file.
-            voice: ElevenLabs voice name or voice_id.
-            model: ElevenLabs model ID.
-            speed: Speech speed multiplier (not natively supported — ignored).
-            stability: Voice stability (0.0-1.0). Lower = more expressive.
-            similarity_boost: Voice similarity (0.0-1.0). Higher = closer to original.
-            style: Style exaggeration (0.0-1.0). Higher = more dramatic.
+            output_path: Where to save the WAV file.
+            voice: Replicate minimax voice_id (see RECOMMENDED_VOICES).
+            model: Replicate model slug. Defaults to minimax/speech-02-hd.
+            speed: Speech speed (0.5-2.0).
+            emotion: One of VALID_EMOTIONS; "auto" lets the model infer.
+            pitch: Pitch shift in semitones (-12 to 12).
+            volume: Output volume (0-10, 1.0 default).
+            language_boost: Language hint (e.g. "English", "Arabic", "Automatic").
 
         Returns:
-            Dict with audio_path, duration_seconds, voice, and model.
+            Dict with audio_path, duration_seconds, voice, model, backend.
         """
-        from elevenlabs import VoiceSettings
+        if emotion not in self.VALID_EMOTIONS:
+            raise ValueError(
+                f"Invalid emotion '{emotion}'. Use one of: {', '.join(self.VALID_EMOTIONS)}"
+            )
 
-        voice_settings = VoiceSettings(
-            stability=stability,
-            similarity_boost=similarity_boost,
-            style=style,
-            use_speaker_boost=True,
+        voice_id = self._resolve_voice_id(voice)
+
+        output = self._client.run(
+            model,
+            input={
+                "text": text,
+                "voice_id": voice_id,
+                "speed": speed,
+                "emotion": emotion,
+                "pitch": pitch,
+                "volume": volume,
+                "language_boost": language_boost,
+                "english_normalization": True,
+                "sample_rate": 32000,
+                "bitrate": 128000,
+                "channel": "mono",
+            },
         )
 
-        audio_iterator = self._client.text_to_speech.convert(
-            text=text,
-            voice_id=self._resolve_voice_id(voice),
-            model_id=model,
-            voice_settings=voice_settings,
-            output_format="pcm_22050",
-        )
+        # replicate>=1.0 returns a FileOutput. Older callers may return a URL string or iterable of bytes.
+        if hasattr(output, "read"):
+            audio_bytes = output.read()
+        elif isinstance(output, (bytes, bytearray)):
+            audio_bytes = bytes(output)
+        elif isinstance(output, str):
+            import requests
 
-        # Collect all audio chunks
-        audio_bytes = b"".join(audio_iterator)
+            audio_bytes = requests.get(output, timeout=60).content
+        else:
+            audio_bytes = b"".join(output)
 
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
 
-        # Write PCM data as WAV (16-bit mono, 22050 Hz)
-        with wave.open(str(out), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(22050)
-            wf.writeframes(audio_bytes)
+        # minimax returns mp3; convert to WAV so downstream (moviepy + _get_wav_duration) stays happy.
+        self._mp3_bytes_to_wav(audio_bytes, out)
 
         duration = _get_wav_duration(str(out))
 
         return {
             "audio_path": str(out),
             "duration_seconds": round(duration, 2),
-            "voice": voice,
+            "voice": voice_id,
             "model": model,
-            "backend": "elevenlabs",
+            "backend": "replicate",
         }
 
     def synthesize_scenes(
         self,
         scenes: list[dict],
         output_dir: str,
-        voice: str = "Rachel",
-        model: str = "eleven_multilingual_v2",
+        voice: str = "Friendly_Person",
+        model: str = MODEL_ID,
         speed: float = 1.0,
-        stability: float = 0.35,
-        similarity_boost: float = 0.75,
-        style: float = 0.45,
+        emotion: str = "auto",
+        pitch: int = 0,
+        volume: float = 1.0,
+        language_boost: str = "Automatic",
     ) -> list[dict]:
-        """Generate voiceover for each scene's voiceover_text.
-
-        Args:
-            scenes: List of scene dicts, each with a 'voiceover_text' field.
-            output_dir: Directory to save audio files.
-            voice: ElevenLabs voice name or ID.
-            model: ElevenLabs model ID.
-            speed: Speech speed (ignored for ElevenLabs).
-            stability: Voice stability.
-            similarity_boost: Voice similarity.
-            style: Style exaggeration.
-
-        Returns:
-            List of result dicts with per-scene durations.
-        """
+        """Generate voiceover for each scene's voiceover_text."""
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         results = []
@@ -451,205 +503,129 @@ class ElevenLabsVoiceEngine:
             out_path = out_dir / f"scene_{idx:02d}_voiceover.wav"
             result = self.synthesize(
                 text, str(out_path), voice=voice, model=model,
-                speed=speed, stability=stability,
-                similarity_boost=similarity_boost, style=style,
+                speed=speed, emotion=emotion, pitch=pitch,
+                volume=volume, language_boost=language_boost,
             )
             result["scene_index"] = idx
             results.append(result)
 
         return results
 
+    WHISPER_MODEL_ID = "vaibhavs10/incredibly-fast-whisper"
+
+    # incredibly-fast-whisper expects full lowercase language names, not ISO codes.
+    _WHISPER_LANG_NAMES = {
+        "en": "english", "ar": "arabic", "es": "spanish", "fr": "french",
+        "de": "german", "ja": "japanese", "ko": "korean", "zh": "chinese",
+        "hi": "hindi", "pt": "portuguese",
+    }
+
     def get_word_timestamps(self, audio_path: str, text: str, duration_seconds: float, language: str = "en") -> list[dict]:
-        """Get word-level timestamps using ElevenLabs alignment API.
+        """Get word-level timestamps.
 
-        Falls back to OpenAI Whisper or proportional estimation if alignment fails.
-
-        Args:
-            audio_path: Path to the voiceover audio file.
-            text: The spoken text.
-            duration_seconds: Total audio duration.
-            language: Language code for Whisper hint (e.g. "en", "ar").
-
-        Returns:
-            List of dicts with word, start, and end times.
+        Prefers Replicate's vaibhavs10/incredibly-fast-whisper (keeps the pipeline Replicate-only).
+        Falls back to OpenAI Whisper API → faster-whisper → proportional estimation.
         """
-        # Try ElevenLabs alignment endpoint first
         try:
-            timestamps = self._elevenlabs_alignment(audio_path, text)
+            timestamps = self._replicate_whisper_word_timestamps(audio_path, language=language)
             if timestamps:
-                logger.info("Word timestamps obtained via ElevenLabs alignment (%d words)", len(timestamps))
+                logger.info(
+                    "Word timestamps via Replicate incredibly-fast-whisper (%d words)", len(timestamps)
+                )
                 return timestamps
         except Exception as e:
-            logger.warning("ElevenLabs alignment failed: %s", e)
+            logger.warning("Replicate incredibly-fast-whisper failed: %s", e)
 
-        # Fall back to OpenAI Whisper if available
-        api_key = os.getenv("OPENAI_API_KEY")
-        if api_key:
-            try:
-                engine = OpenAIVoiceEngine.__new__(OpenAIVoiceEngine)
-                timestamps = engine._whisper_word_timestamps(audio_path, api_key, language=language)
-                if timestamps:
-                    logger.info("Word timestamps obtained via Whisper fallback (%d words)", len(timestamps))
-                    return timestamps
-            except Exception as e:
-                logger.warning("Whisper word timestamps failed: %s", e)
+        # Fallback chain: OpenAI Whisper API → local faster-whisper → proportional.
+        try:
+            engine = OpenAIVoiceEngine.__new__(OpenAIVoiceEngine)
+            return engine.get_word_timestamps(audio_path, text, duration_seconds, language=language)
+        except Exception as e:
+            logger.warning("Whisper fallback chain failed: %s", e)
+            return OpenAIVoiceEngine._estimate_word_timestamps(None, text, duration_seconds)
 
-        # Final fallback: proportional estimation
-        logger.info("Using proportional word timestamp estimation")
-        return OpenAIVoiceEngine._estimate_word_timestamps(None, text, duration_seconds)
-
-    def _elevenlabs_alignment(self, audio_path: str, text: str) -> list[dict]:
-        """Get word-level timestamps via ElevenLabs speech-to-speech alignment.
-
-        Uses the ElevenLabs API alignment endpoint for accurate word timing.
-        """
-        import requests
+    def _replicate_whisper_word_timestamps(self, audio_path: str, language: str = "en") -> list[dict]:
+        """Word-level timestamps via Replicate's vaibhavs10/incredibly-fast-whisper (whisper-large-v3)."""
+        whisper_lang = self._WHISPER_LANG_NAMES.get(language, "english")
 
         with open(audio_path, "rb") as f:
-            audio_data = f.read()
+            output = self._client.run(
+                self.WHISPER_MODEL_ID,
+                input={
+                    "audio": f,
+                    "task": "transcribe",
+                    "timestamp": "word",
+                    "batch_size": 24,
+                    "language": whisper_lang,
+                },
+            )
 
-        response = requests.post(
-            "https://api.elevenlabs.io/v1/speech-to-speech/alignment",
-            headers={"xi-api-key": self._api_key},
-            files={"audio": ("audio.wav", audio_data, "audio/wav")},
-            data={"text": text},
-            timeout=30,
-        )
-
-        if response.status_code != 200:
-            logger.debug("ElevenLabs alignment returned %d", response.status_code)
+        if not isinstance(output, dict):
             return []
 
-        data = response.json()
-        alignment = data.get("alignment", {})
-        chars = alignment.get("characters", [])
-        char_starts = alignment.get("character_start_times_seconds", [])
-        char_ends = alignment.get("character_end_times_seconds", [])
-
-        if not chars or not char_starts or not char_ends:
-            return []
-
-        # Reconstruct words from character-level alignment
         timestamps = []
-        current_word = ""
-        word_start = None
-
-        for i, char in enumerate(chars):
-            if char == " ":
-                if current_word and word_start is not None:
-                    timestamps.append({
-                        "word": current_word,
-                        "start": round(word_start, 3),
-                        "end": round(char_starts[i], 3),
-                    })
-                current_word = ""
-                word_start = None
-            else:
-                if word_start is None:
-                    word_start = char_starts[i]
-                current_word += char
-
-        # Last word
-        if current_word and word_start is not None:
+        for chunk in output.get("chunks", []) or []:
+            ts = chunk.get("timestamp") or [None, None]
+            start, end = ts[0], ts[1] if len(ts) > 1 else None
+            if start is None or end is None:
+                continue
+            word = (chunk.get("text") or "").strip()
+            if not word:
+                continue
             timestamps.append({
-                "word": current_word,
-                "start": round(word_start, 3),
-                "end": round(char_ends[-1], 3),
+                "word": word,
+                "start": round(float(start), 3),
+                "end": round(float(end), 3),
             })
-
         return timestamps
 
     def _resolve_voice_id(self, voice: str) -> str:
-        """Resolve a voice name or ID to a voice_id.
-
-        Accepts either a voice_id directly or a voice name (case-insensitive).
-        """
-        # Check if it's already a voice_id (contains no spaces, looks like an ID)
+        """Resolve a voice name or voice_id to a minimax voice_id."""
         for rec in self.RECOMMENDED_VOICES:
             if voice == rec["voice_id"] or voice.lower() == rec["name"].lower():
                 return rec["voice_id"]
-
-        # Try fetching from API voice list
-        voices = self.list_voices()
-        for v in voices:
-            if voice == v["voice_id"] or voice.lower() == v["name"].lower():
-                return v["voice_id"]
-
-        # Assume it's a voice_id if we can't resolve it
+        # Assume caller passed a voice_id that isn't in RECOMMENDED_VOICES.
         return voice
 
     def list_voices(self, language: str | None = None) -> list[dict]:
-        """Fetch available voices from ElevenLabs API. Cached for the session.
+        """Return the curated Replicate minimax voice list.
 
-        Args:
-            language: Optional language code to filter voices by language support.
+        minimax/speech-02-hd voices are multilingual — every entry is tagged with all supported language codes.
+        If ``language`` is provided, the recommended voice for that language is sorted to the front.
         """
-        if self._voice_cache is not None:
-            voices = self._voice_cache
-        else:
-            try:
-                response = self._client.voices.get_all()
-                voices = []
-                for v in response.voices:
-                    languages = self._extract_languages(v)
-                    voices.append({
-                        "voice_id": v.voice_id,
-                        "name": v.name,
-                        "description": getattr(v, "description", "") or "",
-                        "category": getattr(v, "category", "premade") or "premade",
-                        "preview_url": getattr(v, "preview_url", None),
-                        "gender": self._extract_gender(v),
-                        "languages": languages,
-                        "backend": "elevenlabs",
-                    })
-                self._voice_cache = voices
-                logger.info("Fetched %d voices from ElevenLabs API", len(voices))
-            except Exception as e:
-                logger.warning("Failed to fetch ElevenLabs voices: %s — using recommended list", e)
-                self._voice_cache = list(self.RECOMMENDED_VOICES)
-                voices = self._voice_cache
+        supported = ["en", "ar", "es", "fr", "de", "ja", "ko", "zh", "hi", "pt"]
+        voices = []
+        for rec in self.RECOMMENDED_VOICES:
+            v = dict(rec)
+            v["languages"] = supported
+            v["backend"] = "replicate"
+            voices.append(v)
 
-        if language:
-            filtered = [v for v in voices if language in v.get("languages", ["en"])]
-            if filtered:
-                return filtered
-            logger.info("No voices found for language '%s', returning all voices", language)
+        if language and language in LANGUAGE_VOICE_MAP_REPLICATE:
+            recommended = LANGUAGE_VOICE_MAP_REPLICATE[language]
+            voices.sort(key=lambda v: 0 if v["voice_id"] == recommended else 1)
         return voices
 
     @staticmethod
-    def _extract_gender(voice_obj: object) -> str:
-        """Extract gender from voice labels if available."""
-        labels = getattr(voice_obj, "labels", {}) or {}
-        if isinstance(labels, dict):
-            return labels.get("gender", "unknown")
-        return "unknown"
+    def _mp3_bytes_to_wav(mp3_bytes: bytes, output_path: Path) -> None:
+        """Convert mp3 bytes to a 22050 Hz 16-bit mono WAV at output_path."""
+        import tempfile
 
-    @staticmethod
-    def _extract_languages(voice_obj: object) -> list[str]:
-        """Extract supported language codes from voice metadata."""
-        # ElevenLabs voices may have language info in various places
-        languages = []
+        from pydub import AudioSegment
 
-        # Check for fine_tuning.language or similar attributes
-        fine_tuning = getattr(voice_obj, "fine_tuning", None)
-        if fine_tuning:
-            lang = getattr(fine_tuning, "language", None)
-            if lang:
-                languages.append(lang)
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            tmp.write(mp3_bytes)
+            tmp_path = tmp.name
 
-        # Check labels for language info
-        labels = getattr(voice_obj, "labels", {}) or {}
-        if isinstance(labels, dict):
-            lang_label = labels.get("language", "")
-            if lang_label:
-                languages.append(lang_label)
-
-        # Multilingual v2 voices generally support all languages
-        # If no specific language metadata, assume multilingual support
-        if not languages:
-            languages = ["en", "ar", "es", "fr", "de", "ja", "ko", "zh", "hi", "pt"]
-
-        return languages
+        try:
+            audio = AudioSegment.from_file(tmp_path, format="mp3")
+            audio = audio.set_channels(1).set_frame_rate(22050).set_sample_width(2)
+            audio.export(str(output_path), format="wav")
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # ── Music Engine ─────────────────────────────────────────────────────────────
@@ -824,15 +800,15 @@ class MusicEngine:
 
 
 # ── Factory Function ─────────────────────────────────────────────────────────
-def create_voice_engine() -> OpenAIVoiceEngine | ElevenLabsVoiceEngine:
+def create_voice_engine() -> OpenAIVoiceEngine | ReplicateVoiceEngine:
     """Create and return the best available voice engine.
 
-    Priority: ElevenLabs (premium) > OpenAI TTS (default).
+    Priority: Replicate (minimax/speech-02-hd, premium multilingual) > OpenAI TTS (default).
     Raises RuntimeError if no API key is available.
     """
-    if os.getenv("ELEVENLABS_API_KEY"):
-        engine = ElevenLabsVoiceEngine()
-        logger.info("Voice engine initialized: ElevenLabs (premium)")
+    if os.getenv("REPLICATE_API_TOKEN"):
+        engine = ReplicateVoiceEngine()
+        logger.info("Voice engine initialized: Replicate (minimax/speech-02-hd)")
         return engine
 
     if os.getenv("OPENAI_API_KEY"):
@@ -841,7 +817,7 @@ def create_voice_engine() -> OpenAIVoiceEngine | ElevenLabsVoiceEngine:
         return engine
 
     raise RuntimeError(
-        "No voice API key found. Set ELEVENLABS_API_KEY (premium) or "
+        "No voice API key found. Set REPLICATE_API_TOKEN (premium) or "
         "OPENAI_API_KEY in your .env file to enable voice generation."
     )
 
