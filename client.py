@@ -388,6 +388,18 @@ async def handle_slash_command(
     /cache status        Show cached assets for current project
     /cache clear         Clear asset cache (force regeneration)
 
+  {C_CYAN}Autonomous Optimizer (Meta Ads):{C_RESET}
+    /meta status              Show Meta Ads engine config + budget caps
+    /meta insights [preset]   Pull insights (default last_7d) — diagnose winners/losers
+    /meta diagnose [preset]   Classify ads + show recommendations
+    /meta decisions [N]       Show last N decisions (audit trail)
+    /competitors <query>      Search Meta Ad Library for competitor ads
+    /competitors analyze <q>  Search + Vision-analyze + cluster competitor themes
+    /optimizer status         Show optimizer state (last brief, last run)
+    /optimizer run [phase]    Run one cycle (read|publish|scale, default read)
+    /optimizer brief          Show the latest creative brief
+    /optimizer runs           Show recent cycle runs
+
   {C_CYAN}Session:{C_RESET}
     /retry               Retry the last failed tool call
     /history             Show recent conversation exchanges
@@ -1243,6 +1255,170 @@ Or just type naturally to talk to Claude.""")
                                     break
         else:
             print("  No conversation history yet.")
+        return True, None, None
+
+    if cmd == "/meta":
+        sub = arg1.lower() if arg1 else "status"
+        if sub == "status":
+            r = await session.call_tool("meta_status", {})
+            data = json.loads(r.content[0].text)
+            print(f"\n  {C_BOLD}Meta Ads Engine{C_RESET}")
+            for k, v in data.items():
+                print(f"    {k}: {v}")
+            return True, None, None
+        if sub == "insights":
+            preset = arg2 or "last_7d"
+            r = await session.call_tool("meta_fetch_insights", {"date_preset": preset, "time_increment": "all_days"})
+            data = json.loads(r.content[0].text)
+            if "error" in data:
+                print_error(data["error"])
+                return True, None, None
+            print(f"\n  {C_BOLD}{data['count']} ad rows ({preset}):{C_RESET}\n")
+            for row in data.get("rows", [])[:25]:
+                k = row["kpis"]
+                print(f"    {C_CYAN}{row.get('ad_name', row['ad_id'])[:40]:<40}{C_RESET} "
+                      f"spend=${k['spend']:.2f} ROAS={k['roas']:.2f} CPA=${k['cpa']:.2f} "
+                      f"hook={k['hook_rate']*100:.1f}% freq={k['frequency']:.2f}")
+            return True, None, None
+        if sub == "diagnose":
+            preset = arg2 or "last_7d"
+            r = await session.call_tool("meta_diagnose_ads", {"date_preset": preset})
+            data = json.loads(r.content[0].text)
+            if "error" in data:
+                print_error(data["error"])
+                return True, None, None
+            print(f"\n  {C_BOLD}Diagnoses:{C_RESET}\n")
+            for d in data.get("diagnoses", []):
+                color = {"winner": C_GREEN, "loser": C_RED, "fatigued": C_YELLOW}.get(d["classification"], C_DIM)
+                print(f"    {color}[{d['classification']:>9}]{C_RESET} {d.get('ad_name', d['ad_id'])[:50]} (conf={d['confidence']:.2f})")
+                for reason in d.get("reasons", []):
+                    print(f"        {C_DIM}{reason}{C_RESET}")
+            print(f"\n  {C_BOLD}Recommendations:{C_RESET}\n")
+            for rec in data.get("recommendations", []):
+                print(f"    {C_CYAN}{rec['action']:>15}{C_RESET} → {rec['target']} ({rec['reason']})")
+            return True, None, None
+        if sub == "decisions":
+            limit = int(arg2) if arg2.isdigit() else 30
+            r = await session.call_tool("meta_decisions_log", {"limit": limit})
+            decisions = json.loads(r.content[0].text)
+            if not decisions:
+                print("  No decisions logged yet.")
+                return True, None, None
+            print(f"\n  {C_BOLD}Last {len(decisions)} decisions:{C_RESET}\n")
+            for d in decisions[-limit:]:
+                marker = f"{C_GREEN}✓{C_RESET}" if d.get("executed") else f"{C_DIM}·{C_RESET}"
+                dry = " [DRY]" if d.get("dry_run") else ""
+                print(f"    {marker} {d.get('action'):<10} {d.get('target', '')[:30]:<30} {d.get('reason', '')[:60]}{dry}")
+            return True, None, None
+        print(f"Unknown /meta subcommand: {sub}")
+        return True, None, None
+
+    if cmd == "/competitors":
+        sub_or_query = arg1
+        if not sub_or_query:
+            print("Usage: /competitors <search query>  or  /competitors analyze <search query>")
+            return True, None, None
+        if sub_or_query.lower() == "analyze":
+            if not arg2:
+                print("Usage: /competitors analyze <search query>")
+                return True, None, None
+            r = await session.call_tool("competitor_analyze", {"search_terms": arg2, "limit": 15})
+            data = json.loads(r.content[0].text)
+            if "error" in data:
+                print_error(data["error"])
+                return True, None, None
+            print(f"\n  {C_BOLD}Analyzed {data['ads_analyzed']}/{data['ads_seen']} competitor ads{C_RESET}\n")
+            themes = data.get("themes", {})
+            print(f"  {C_CYAN}Top hooks:{C_RESET}      {themes.get('hooks')}")
+            print(f"  {C_CYAN}Top formats:{C_RESET}    {themes.get('formats')}")
+            print(f"  {C_CYAN}Palette words:{C_RESET}  {themes.get('palette_words')}")
+            print(f"  {C_CYAN}Top CTAs:{C_RESET}       {themes.get('ctas')}")
+            return True, None, None
+        # Plain search
+        query = (arg1 + " " + arg2).strip()
+        r = await session.call_tool("competitor_search", {"search_terms": query, "limit": 25})
+        ads = json.loads(r.content[0].text)
+        if isinstance(ads, dict) and "error" in ads:
+            print_error(ads["error"])
+            return True, None, None
+        print(f"\n  {C_BOLD}{len(ads)} competitor ads for '{query}':{C_RESET}\n")
+        for ad in ads[:15]:
+            text = (ad.get("creative_text") or "").replace("\n", " ")[:80]
+            print(f"    {C_CYAN}{ad.get('page_name', '?')[:25]:<25}{C_RESET} {text}")
+        return True, None, None
+
+    if cmd == "/optimizer":
+        sub = arg1.lower() if arg1 else "status"
+        if sub == "status":
+            r = await session.read_resource("info://optimizer")
+            content = r.contents[0].text if r.contents else "{}"
+            data = json.loads(content)
+            print(f"\n  {C_BOLD}Optimizer Status{C_RESET}\n")
+            print(f"  Meta available: {data['meta'].get('available')}")
+            print(f"  Meta can write: {data['meta'].get('can_write')}")
+            print(f"  Dry run:        {data['meta'].get('dry_run')}")
+            print(f"  Daily cap:      ${data['meta'].get('daily_budget_cap_usd', 0):.2f}")
+            print(f"  Competitors:    {data.get('competitor_engine_available')}")
+            print(f"  Vision:         {data.get('vision_available')}")
+            last_run = data.get("last_run")
+            if last_run:
+                print(f"\n  Last run: phase={last_run.get('phase')} executed={last_run.get('n_executed')} blocked={last_run.get('n_blocked')} errors={last_run.get('n_errors')}")
+            brief = data.get("last_brief")
+            if brief:
+                print(f"\n  Latest brief: hook={brief.get('hook_directive')} format={brief.get('format_directive')}")
+            return True, None, None
+        if sub == "run":
+            phase = arg2.lower() if arg2 else "read"
+            if phase not in ("read", "publish", "scale"):
+                print(f"Invalid phase '{phase}'. Use read, publish, or scale.")
+                return True, None, None
+            print(f"  {C_DIM}Running optimizer cycle (phase={phase})...{C_RESET}")
+            r = await session.call_tool("optimizer_run_cycle", {"phase": phase})
+            data = json.loads(r.content[0].text)
+            print(f"\n  {C_BOLD}{data.get('summary', '')}{C_RESET}")
+            if data.get("decisions_executed"):
+                print(f"\n  {C_GREEN}Executed:{C_RESET}")
+                for d in data["decisions_executed"]:
+                    print(f"    • {d['action']} {d['target']} — {d['reason']}")
+            if data.get("decisions_blocked"):
+                print(f"\n  {C_DIM}Blocked:{C_RESET}")
+                for d in data["decisions_blocked"]:
+                    print(f"    · {d['action']} {d['target']} — {d.get('blocked_by', d.get('reason'))}")
+            if data.get("errors"):
+                for e in data["errors"]:
+                    print_error(e)
+            return True, None, None
+        if sub == "brief":
+            r = await session.call_tool("optimizer_next_brief", {})
+            data = json.loads(r.content[0].text)
+            if "error" in data:
+                print_error(data["error"])
+                return True, None, None
+            print(f"\n  {C_BOLD}Next Creative Brief{C_RESET}\n")
+            for k in ("objective", "target_metric", "hook_directive", "format_directive", "tone_directive", "cta_directive", "notes"):
+                print(f"    {C_CYAN}{k:<20}{C_RESET} {data.get(k)}")
+            if data.get("must_avoid"):
+                print(f"    {C_CYAN}{'must_avoid':<20}{C_RESET} {', '.join(data['must_avoid'])}")
+            if data.get("inspired_by_winners"):
+                print(f"    {C_CYAN}{'from winners':<20}{C_RESET} {', '.join(data['inspired_by_winners'][:5])}")
+            return True, None, None
+        if sub == "runs":
+            r = await session.call_tool("optimizer_runs_log", {"limit": 20})
+            runs = json.loads(r.content[0].text)
+            if not runs:
+                print("  No runs yet.")
+                return True, None, None
+            print(f"\n  {C_BOLD}Last {len(runs)} cycle runs:{C_RESET}\n")
+            for run in runs:
+                from datetime import datetime as _dt
+                ts = _dt.fromtimestamp(run.get("started_at", 0)).strftime("%Y-%m-%d %H:%M")
+                print(f"    {C_DIM}{ts}{C_RESET} phase={run.get('phase'):<8} "
+                      f"diag={run.get('n_diagnoses', 0):>3} "
+                      f"exec={run.get('n_executed', 0):>2} "
+                      f"block={run.get('n_blocked', 0):>2} "
+                      f"err={run.get('n_errors', 0):>2}")
+            return True, None, None
+        print(f"Unknown /optimizer subcommand: {sub}")
         return True, None, None
 
     print(f"Unknown command: {cmd}. Type /help for available commands.")
