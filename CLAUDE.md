@@ -25,6 +25,10 @@ uv run mcp run server.py       # Run server standalone
 - **image_engine.py** — Image generation with two backends: Replicate API (Flux Schnell, ~1-2s/image) and local Stable Diffusion XL (fallback). Auto-selects based on `REPLICATE_API_TOKEN` env var. API backends generate at native platform resolution (1080x1920 for 9:16, etc.); local SDXL generates at model-optimal resolution (768x1344) and relies on upscaling.
 - **audio_engine.py** — Voice generation with two backends: ElevenLabs (premium, ultra-natural voices via `eleven_multilingual_v2`) and OpenAI TTS API (default fallback). Auto-selects based on `ELEVENLABS_API_KEY` env var (priority: ElevenLabs > OpenAI). ElevenLabs provides voice settings (stability, similarity_boost, style) for expressive ad delivery, plus native word-level alignment timestamps (no Whisper needed). OpenAI TTS uses Whisper API for word timestamps with faster-whisper local fallback, then proportional estimation. Also includes programmatic background music with crossfade-smooth looping. **Multilingual support:** `language` parameter on voice generation selects appropriate voice defaults per language (`LANGUAGE_VOICE_MAP_OPENAI`/`LANGUAGE_VOICE_MAP_ELEVENLABS`), forces `eleven_multilingual_v2` for non-English ElevenLabs, adjusts stability for Arabic (0.50), and passes language hints to Whisper for accurate transcription.
 - **stock_engine.py** — `StockVideoEngine` integrates Pexels Video API for stock footage. Search and download HD clips for establishing shots, lifestyle footage, backgrounds. Requires `PEXELS_API_KEY`. Rate-limited (200 req/hour free tier).
+- **meta_ads_engine.py** — Meta Marketing API client. `MetaAdsEngine` reads insights (`fetch_insights`), derives KPIs (ROAS, CPA, hook_rate, thumbstop, hold_rate via `derive_kpis`), and writes (pause_ad, scale_adset_budget, upload_video, create_video_ad, activate_ad). Every write checks `META_DRY_RUN`, daily-spend cap (`META_DAILY_BUDGET_CAP`), and per-decision approval threshold (`META_AUTO_APPROVE_USD`). Decisions append to `~/.advideo/optimizer/decisions.jsonl` for audit. New ads are always created PAUSED — `activate_ad` is a separate, explicit step.
+- **competitor_engine.py** — Meta Ad Library + Claude-Vision creative analyzer. `CompetitorEngine.search_ads` queries `/ads_archive` for active competitor creatives by keyword or page id. `analyze_creative` extracts structured features (hook_type, format, palette_keywords, voice_tone_hint, cta_wording, summary) via Claude. `cluster_themes` returns frequency-weighted top hooks/formats/palette/CTAs. Cached at `~/.advideo/competitor_cache/` for 6h.
+- **insights_engine.py** — Stateless analyzer. `InsightsEngine.diagnose` classifies each ad as winner/loser/fatigued/watching/untested using account-relative ROAS thresholds + frequency + CTR-decay signals. `recommend` maps diagnoses to {pause, scale, create_variant} actions with confidence scores. `build_brief` synthesizes a `CreativeBrief` from winners + competitor themes for the next round of script generation. `Thresholds` dataclass exposes all decision gates.
+- **optimizer_loop.py** — The closed-loop controller. `OptimizerLoop.run_once` performs one full cycle: pull insights → diagnose → competitor scan → build brief → execute (gated by phase). Phases: `read` (diagnostic only, no writes), `publish` (pause losers + create PAUSED ads), `scale` (full autonomy + budget scaling). Designed for cron / systemd timer: `uv run python -m optimizer_loop`. Persists creative briefs to `~/.advideo/optimizer/next_brief.json` and run audit log to `runs.jsonl`. Per-adset scale baselines enforce `max_scale_factor` cap.
 - **video_engine.py** — Video composition (MoviePy) and platform export (FFmpeg). `VideoComposer` handles scene compositing with transitions, text overlays, Ken Burns effects (5 styles + random) for static images, direct video clip playback for stock footage, audio mixing with automatic voiceover ducking. Post-transition duration check ensures video always covers the full voiceover (extends last scene if transition overlaps shrink total duration). `VideoExporter` handles platform-specific encoding with hardware acceleration detection (NVENC, VideoToolbox, VAAPI) and automatic software fallback. **Multilingual support:** `language` parameter on `compose()` and `add_subtitles()` enables RTL text rendering (Arabic, Hebrew, Farsi, Urdu) via Pillow's native HarfBuzz backend (`direction='rtl'`), dual-script font selection (Arial Unicode / Noto Sans for mixed Arabic+English text), auto font-size reduction for overflow, and bundled Noto Sans Arabic font in `fonts/`.
 - **progress.py** — `ProgressReporter` utility for CLI progress indicators (spinners, step counters)
 
@@ -43,6 +47,7 @@ The client connects to the MCP server via stdio, discovers all tools, converts t
 **Quality Gates:** evaluate_scene_image, evaluate_voiceover (with `language` parameter for language-aware WPM targets and Arabic text normalization), evaluate_background_music, evaluate_asset_consistency, evaluate_composition
 **Cache:** get_cache_status, clear_project_cache
 **System:** check_system, install_model
+**Autonomous Optimizer (Meta Ads):** meta_status, meta_fetch_insights, meta_diagnose_ads, meta_pause_ad, meta_scale_adset, meta_upload_video, meta_create_ad, meta_activate_ad, meta_list_adsets, meta_decisions_log, competitor_search, competitor_analyze, optimizer_run_cycle, optimizer_next_brief, optimizer_runs_log, optimizer_log_creative
 
 ### MCP Resources
 
@@ -59,6 +64,8 @@ The client connects to the MCP server via stdio, discovers all tools, converts t
 - `config://pricing` — Per-operation cost estimates for API-based generation tools
 - `config://brand-profile` — Currently loaded brand profile (or empty if none)
 - `config://ad-templates` — 8 proven ad frameworks with scene structures
+- `config://optimizer-thresholds` — Live decision gates for the optimizer (winner/loser ROAS multipliers, fatigue freq, scale step, max scale factor)
+- `info://optimizer` — Live optimizer status: Meta config, last brief, last cycle run
 
 ### MCP Prompts
 
@@ -69,6 +76,7 @@ The client connects to the MCP server via stdio, discovers all tools, converts t
 - `scene_to_image_prompt` — Scene-to-Stable-Diffusion prompt converter with platform-aware safe-zone framing
 - `suggest_voice` — Analyze script tone/audience/platform to recommend best TTS voice (ElevenLabs or OpenAI)
 - `final_review` — Quality checklist for video composition plans before rendering
+- `autonomous_optimizer_system` — System prompt that turns Claude into the brain of the autonomous optimizer loop (read/publish/scale phases, guardrails, decision rules)
 - `asset_grader` — Quality gate instructions for asset generation phase (retry rules, drift prevention, pipeline order)
 
 ### Client Commands
@@ -119,6 +127,18 @@ System:
   /resources              List MCP resources
   /cache status           Show cached assets for current project
   /cache clear            Clear asset cache (force regeneration)
+
+Autonomous Optimizer (Meta Ads):
+  /meta status                Show Meta Ads engine config + budget caps
+  /meta insights [preset]     Pull insights (default last_7d), show ROAS/CPA/hook-rate per ad
+  /meta diagnose [preset]     Classify ads (winner/loser/fatigued) + show recommendations
+  /meta decisions [N]         Show last N decisions (audit trail)
+  /competitors <query>        Search Meta Ad Library for competitor ads
+  /competitors analyze <q>    Search + Vision-analyze + cluster competitor themes
+  /optimizer status           Show optimizer state (last brief, last run)
+  /optimizer run [phase]      Run one cycle (read|publish|scale, default read)
+  /optimizer brief            Show the latest creative brief
+  /optimizer runs             Show recent cycle runs
 
 Session:
   /retry                  Retry the last failed tool call
@@ -192,6 +212,52 @@ Conversation history is saved to `projects/<id>/conversation.json` after each ex
 - At round 17-18, Claude receives a system warning to wrap up
 - At round 20, the user sees a visible warning that the limit was reached
 
+### Autonomous Optimizer (Meta Ads)
+
+The optimizer closes the loop between live Meta Ads performance and the creative pipeline. One cycle (`OptimizerLoop.run_once`):
+1. **Pull** insights via `MetaAdsEngine.fetch_insights` (per-ad, daily breakdown).
+2. **Diagnose** via `InsightsEngine.diagnose` — every ad classified as winner / loser / fatigued / watching / untested using account-relative ROAS multipliers, frequency, and CTR-decay.
+3. **Scout competitors** via `CompetitorEngine` — Meta Ad Library search + Claude Vision feature extraction + theme clustering.
+4. **Build a brief** via `InsightsEngine.build_brief` — what hook/format/tone/CTA to try next, what to avoid, who we're learning from.
+5. **Execute** recommendations gated by phase:
+   - `read` — no writes, brief still saved.
+   - `publish` — pause losers, create new ads (always PAUSED). Humans activate.
+   - `scale` — full autonomy: pause, scale winners (capped), activate new ads.
+
+**Persistent state** (under `~/.advideo/optimizer/`):
+- `decisions.jsonl` — every API write (or dry-run intent) appended for audit
+- `runs.jsonl` — one line per cycle with summary counts + errors
+- `next_brief.json` — latest creative brief, consumed by the next script generation
+- `creatives.jsonl` — ad_id → script + hook + format + tone + CTA, used by `build_brief` to learn what makes winners
+- `scale_baselines.json` — original budget per adset, enforces `max_scale_factor`
+
+**Cron / systemd timer**: `uv run python -m optimizer_loop` runs one cycle and exits. Phase via `OPTIMIZER_PHASE`.
+
+**Guardrails — non-negotiable**:
+- `META_DRY_RUN=1` blocks all writes (dry-run logs only). Default for first runs.
+- `META_DAILY_BUDGET_CAP` (USD) — hard cap on total daily spend; engine refuses any scale that would exceed it.
+- `META_AUTO_APPROVE_USD` — per-decision spend threshold; above it, the engine refuses and the human must intervene.
+- New ads always created in `PAUSED` state — `meta_activate_ad` is a separate explicit step.
+- Statistical significance gate: ads with `spend < min_spend_for_decision` or `impressions < min_impressions_for_decision` are classified `untested` and never killed/scaled.
+- Per-adset `max_scale_factor` — winners cannot be scaled beyond N× their original budget (default 4×).
+
+**Decision thresholds** (tunable via `Thresholds` dataclass / `config://optimizer-thresholds`):
+- `min_spend_for_decision`: $30
+- `min_impressions_for_decision`: 2000
+- `winner_roas_multiplier`: 1.5× account median ROAS
+- `loser_roas_multiplier`: 0.5× account median ROAS
+- `fatigue_frequency`: 3.5
+- `fatigue_ctr_drop_pct`: 30% drop vs first-3-days baseline
+- `scale_step_pct`: +25% per cycle (gentle)
+- `max_scale_factor`: 4× original
+
+**Competitor intel anti-plagiarism**: Vision analysis extracts structured features (hook_type, format, palette_keywords) — never raw copy. The brief surfaces themes for inspiration; the script generator must rewrite, not paraphrase. Brand profile `forbidden_phrases` are checked before any activation.
+
+**Recommended rollout**:
+1. Set `META_DRY_RUN=1`, `OPTIMIZER_PHASE=read` for at least 1 week. Validate diagnoses match your judgment.
+2. Set `OPTIMIZER_PHASE=publish` with a low `META_AUTO_APPROVE_USD` (e.g. $10). Review every PAUSED ad before activating.
+3. Move to `OPTIMIZER_PHASE=scale` only after publish phase produces consistently good creatives.
+
 ## Environment
 
 Requires `ANTHROPIC_API_KEY` in a `.env` file (see `.env.example`).
@@ -208,6 +274,8 @@ Optional: Set `CLAUDE_MODEL` to override the default Claude model (default: `cla
 
 **Prompt caching** is enabled by default — the system prompt uses Anthropic's `cache_control: ephemeral` so rounds 2-20 in a tool-use session pay only 10% of normal input cost for the cached system prompt. No configuration needed.
 
+Optional (Autonomous Optimizer): Set `META_ACCESS_TOKEN`, `META_AD_ACCOUNT_ID`, and `META_PAGE_ID` to enable Meta Marketing API integration. Get a long-lived user or system-user token from a Meta Business app with `ads_read`, `ads_management`, and `pages_read_engagement` scopes. Always start with `META_DRY_RUN=1` and `OPTIMIZER_PHASE=read`. Set `META_DAILY_BUDGET_CAP` (USD) and `META_AUTO_APPROVE_USD` (per-decision threshold) before moving to `publish` or `scale` phases. The same `META_ACCESS_TOKEN` enables `competitor_engine.py` (Meta Ad Library reads).
+
 ## System Requirements
 
 - **Python 3.12+** required
@@ -223,6 +291,9 @@ Optional: Set `CLAUDE_MODEL` to override the default Claude model (default: `cla
 - **Voice generation fails** — Ensure `ELEVENLABS_API_KEY` or `OPENAI_API_KEY` is set in `.env`
 - **Cached assets stale** — Run `/cache clear` to force regeneration
 - **Tool call failed** — Use `/retry` to re-execute the last failed tool call
+- **"Meta engine not configured"** — Set `META_ACCESS_TOKEN` and `META_AD_ACCOUNT_ID` in `.env`. Use `/meta status` to verify.
+- **Optimizer write blocked** — Check `META_DAILY_BUDGET_CAP`, `META_AUTO_APPROVE_USD`, and `OPTIMIZER_PHASE`. Run `/meta decisions` to see why a decision was skipped.
+- **Competitor analysis empty** — Meta Ad Library only returns `ACTIVE` ads in the requested countries; broaden `countries` or check `search_terms`. Vision analysis requires `ANTHROPIC_API_KEY`.
 
 ## Conventions
 

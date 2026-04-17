@@ -18,8 +18,12 @@ from mcp.server.fastmcp import FastMCP
 
 from audio_engine import ElevenLabsVoiceEngine, MusicEngine, OpenAIVoiceEngine, create_voice_engine
 from brand_engine import BrandProfileManager
+from competitor_engine import CompetitorEngine
 from grading_engine import CompositionGrader, ConsistencyGrader, ImageGrader, MusicGrader, VoiceoverGrader
 from image_engine import ASPECT_RATIO_MAP, NATIVE_RESOLUTION_MAP, create_image_engine
+from insights_engine import InsightsEngine, Thresholds
+from meta_ads_engine import MetaAdsEngine
+from optimizer_loop import OptimizerLoop
 from stock_engine import StockVideoEngine
 from video_engine import VideoComposer, VideoExporter
 
@@ -43,6 +47,9 @@ _image_grader = ImageGrader()
 _music_grader = MusicGrader()
 _consistency_grader = ConsistencyGrader()
 _stock_engine = StockVideoEngine()
+_meta_engine = MetaAdsEngine()
+_competitor_engine = CompetitorEngine()
+_insights_engine = InsightsEngine()
 _active_brand_profile: dict | None = None
 
 
@@ -3477,6 +3484,485 @@ When adjusting parameters for a retry:
 After all individual assets pass their gates, run evaluate_asset_consistency BEFORE composing the video. This checks visual coherence, pacing alignment, and music-visual fit.
 
 Never retry more than the maximum allowed attempts per asset type. Always tell the user what issues were found and what you changed on retry. Always offer the user the option to override a failed gate if they are satisfied with the result."""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Autonomous Optimizer — Meta Ads + Competitor Intel + Insights + Loop
+# ─────────────────────────────────────────────────────────────────────────────
+
+@mcp.tool(
+    name="meta_status",
+    description="Show Meta Ads engine status: which credentials are configured, dry-run mode, budget caps.",
+)
+def meta_status() -> str:
+    """Return Meta engine configuration + capabilities as JSON."""
+    return json.dumps(_meta_engine.status())
+
+
+@mcp.tool(
+    name="meta_fetch_insights",
+    description="Pull insights from Meta Marketing API for the configured ad account. Returns enriched KPIs (ROAS, CPA, hook_rate, thumbstop, hold_rate) per ad.",
+)
+def meta_fetch_insights(
+    level: Annotated[str, "ad, adset, campaign, or account"] = "ad",
+    date_preset: Annotated[str, "today, yesterday, last_3d, last_7d, last_14d, last_30d"] = "last_7d",
+    time_increment: Annotated[str, "1 (daily breakdown) or all_days (aggregated)"] = "all_days",
+) -> str:
+    """Fetch insights and return rows enriched with derived KPIs."""
+    if not _meta_engine.available:
+        return json.dumps({"error": "Meta engine not configured. Set META_ACCESS_TOKEN and META_AD_ACCOUNT_ID."})
+    try:
+        rows = _meta_engine.fetch_insights(
+            level=level,
+            date_preset=date_preset,
+            time_increment=int(time_increment) if time_increment.isdigit() else time_increment,
+        )
+    except RuntimeError as e:
+        return json.dumps({"error": str(e)})
+
+    enriched = []
+    for r in rows:
+        kpis = _meta_engine.derive_kpis(r)
+        enriched.append({
+            "ad_id": r.get("ad_id"),
+            "ad_name": r.get("ad_name"),
+            "adset_id": r.get("adset_id"),
+            "campaign_name": r.get("campaign_name"),
+            "date_start": r.get("date_start"),
+            "kpis": {k: round(v, 4) if isinstance(v, float) else v for k, v in kpis.items()},
+        })
+    return json.dumps({"count": len(enriched), "rows": enriched[:200]})
+
+
+@mcp.tool(
+    name="meta_diagnose_ads",
+    description="Pull recent insights and classify each ad as winner / loser / fatigued / watching / untested.",
+)
+def meta_diagnose_ads(
+    date_preset: Annotated[str, "Reporting window (e.g. last_7d, last_14d)"] = "last_7d",
+) -> str:
+    """Diagnose all ads and return classifications + recommendations."""
+    if not _meta_engine.available:
+        return json.dumps({"error": "Meta engine not configured."})
+    try:
+        rows = _meta_engine.fetch_insights(level="ad", date_preset=date_preset, time_increment=1)
+    except RuntimeError as e:
+        return json.dumps({"error": str(e)})
+
+    diagnoses = _insights_engine.diagnose(rows, kpi_fn=_meta_engine.derive_kpis)
+    recs = _insights_engine.recommend(diagnoses)
+    return json.dumps({
+        "diagnoses": [OptimizerLoop._diagnosis_to_dict(d) for d in diagnoses],
+        "recommendations": [OptimizerLoop._rec_to_dict(r) for r in recs],
+    })
+
+
+@mcp.tool(
+    name="meta_pause_ad",
+    description="Pause a Meta ad by id. Always allowed (saves money). Honors dry-run mode.",
+)
+def meta_pause_ad(
+    ad_id: Annotated[str, "The Meta ad id to pause"],
+    reason: Annotated[str, "Why the ad is being paused (logged for audit)"],
+) -> str:
+    """Pause an ad. Returns the Decision record."""
+    if not _meta_engine.available:
+        return json.dumps({"error": "Meta engine not configured."})
+    try:
+        d = _meta_engine.pause_ad(ad_id, reason)
+    except RuntimeError as e:
+        return json.dumps({"error": str(e)})
+    return json.dumps({
+        "action": d.action,
+        "target": d.target,
+        "executed": d.executed,
+        "reason": d.reason,
+        "result": d.api_result,
+        "dry_run": _meta_engine.dry_run,
+    })
+
+
+@mcp.tool(
+    name="meta_scale_adset",
+    description="Increase or decrease an adset's daily budget. Subject to daily cap and human-approval threshold.",
+)
+def meta_scale_adset(
+    adset_id: Annotated[str, "The Meta adset id"],
+    new_daily_budget_cents: Annotated[int, "New daily budget in account currency minor units (cents for USD)"],
+    reason: Annotated[str, "Why this scale is happening (logged for audit)"],
+) -> str:
+    """Scale an adset's daily budget."""
+    if not _meta_engine.available:
+        return json.dumps({"error": "Meta engine not configured."})
+    try:
+        d = _meta_engine.scale_adset_budget(adset_id, new_daily_budget_cents, reason)
+    except RuntimeError as e:
+        return json.dumps({"error": str(e)})
+    return json.dumps({
+        "action": d.action,
+        "target": d.target,
+        "executed": d.executed,
+        "reason": d.reason,
+        "payload": d.payload,
+        "result": d.api_result,
+        "dry_run": _meta_engine.dry_run,
+    })
+
+
+@mcp.tool(
+    name="meta_upload_video",
+    description="Upload a local video file to the Meta ad account's video library. Returns the new video_id.",
+)
+def meta_upload_video(
+    video_path: Annotated[str, "Local path to the rendered .mp4 file (e.g. an export from compose_video)"],
+    title: Annotated[str, "Optional title for the video"] = "",
+) -> str:
+    """Upload a video to Meta."""
+    if not _meta_engine.can_write:
+        return json.dumps({"error": "Meta write requires META_ACCESS_TOKEN, META_AD_ACCOUNT_ID, and META_PAGE_ID."})
+    try:
+        result = _meta_engine.upload_video(video_path, title=title)
+    except RuntimeError as e:
+        return json.dumps({"error": str(e)})
+    return json.dumps(result)
+
+
+@mcp.tool(
+    name="meta_create_ad",
+    description="Create a video ad in an existing adset. The ad is created in PAUSED state — call meta_activate_ad to launch it.",
+)
+def meta_create_ad(
+    adset_id: Annotated[str, "Existing Meta adset id (must already have targeting + budget)"],
+    video_id: Annotated[str, "Meta video id from meta_upload_video"],
+    message: Annotated[str, "Primary ad copy / caption"],
+    link_url: Annotated[str, "Destination URL when viewer clicks the CTA"],
+    call_to_action: Annotated[str, "CTA type: SHOP_NOW, LEARN_MORE, SIGN_UP, DOWNLOAD, GET_OFFER, ORDER_NOW"] = "SHOP_NOW",
+    thumbnail_url: Annotated[str, "Optional thumbnail image URL"] = "",
+    ad_name: Annotated[str, "Optional ad name (e.g. 'remix-of-winner-v3')"] = "",
+) -> str:
+    """Create a paused video ad."""
+    if not _meta_engine.can_write:
+        return json.dumps({"error": "Meta write requires META_ACCESS_TOKEN, META_AD_ACCOUNT_ID, and META_PAGE_ID."})
+    try:
+        d = _meta_engine.create_video_ad(
+            adset_id=adset_id,
+            video_id=video_id,
+            message=message,
+            link_url=link_url,
+            call_to_action=call_to_action,
+            thumbnail_url=thumbnail_url or None,
+            ad_name=ad_name or None,
+        )
+    except RuntimeError as e:
+        return json.dumps({"error": str(e)})
+    return json.dumps({
+        "executed": d.executed,
+        "reason": d.reason,
+        "payload": d.payload,
+        "result": d.api_result,
+        "dry_run": _meta_engine.dry_run,
+    })
+
+
+@mcp.tool(
+    name="meta_activate_ad",
+    description="Flip a PAUSED ad to ACTIVE. Use this after reviewing a freshly created ad.",
+)
+def meta_activate_ad(
+    ad_id: Annotated[str, "The Meta ad id to activate"],
+    reason: Annotated[str, "Why activating now (logged for audit)"] = "manual review passed",
+) -> str:
+    """Activate a paused ad."""
+    if not _meta_engine.available:
+        return json.dumps({"error": "Meta engine not configured."})
+    try:
+        d = _meta_engine.activate_ad(ad_id, reason)
+    except RuntimeError as e:
+        return json.dumps({"error": str(e)})
+    return json.dumps({
+        "executed": d.executed,
+        "result": d.api_result,
+        "dry_run": _meta_engine.dry_run,
+    })
+
+
+@mcp.tool(
+    name="meta_list_adsets",
+    description="List adsets in the configured ad account, optionally scoped to one campaign.",
+)
+def meta_list_adsets(
+    campaign_id: Annotated[str, "Optional campaign id to filter adsets"] = "",
+) -> str:
+    """List adsets."""
+    if not _meta_engine.available:
+        return json.dumps({"error": "Meta engine not configured."})
+    try:
+        return json.dumps(_meta_engine.list_adsets(campaign_id or None))
+    except RuntimeError as e:
+        return json.dumps({"error": str(e)})
+
+
+@mcp.tool(
+    name="meta_decisions_log",
+    description="Return the most recent autonomous decisions logged by the optimizer (audit trail).",
+)
+def meta_decisions_log(
+    limit: Annotated[int, "How many recent decisions to return (max 200)"] = 50,
+) -> str:
+    """Return decision history."""
+    return json.dumps(_meta_engine.recent_decisions(limit=min(limit, 200)))
+
+
+@mcp.tool(
+    name="competitor_search",
+    description="Search the Meta Ad Library for active competitor ads. Provide search_terms or page_ids.",
+)
+def competitor_search(
+    search_terms: Annotated[str, "Keywords to search (e.g. 'protein bar', 'meal prep')"] = "",
+    page_ids: Annotated[str, "Comma-separated competitor page ids"] = "",
+    countries: Annotated[str, "Comma-separated country codes (e.g. 'US,CA')"] = "US",
+    limit: Annotated[int, "Max ads to return (1-50)"] = 25,
+) -> str:
+    """Search Meta Ad Library."""
+    if not _competitor_engine.available:
+        return json.dumps({"error": "Competitor engine requires META_ACCESS_TOKEN."})
+    page_id_list = [p.strip() for p in page_ids.split(",") if p.strip()] or None
+    country_list = [c.strip() for c in countries.split(",") if c.strip()]
+    if not search_terms and not page_id_list:
+        return json.dumps({"error": "Provide search_terms or page_ids."})
+    try:
+        ads = _competitor_engine.search_ads(
+            search_terms=search_terms,
+            page_ids=page_id_list,
+            ad_reached_countries=country_list,
+            limit=min(max(limit, 1), 50),
+        )
+    except (RuntimeError, ValueError) as e:
+        return json.dumps({"error": str(e)})
+    return json.dumps([ad.__dict__ for ad in ads])
+
+
+@mcp.tool(
+    name="competitor_analyze",
+    description="Search competitors AND analyze each creative with Claude. Returns clustered themes (top hooks, formats, palette words, CTAs).",
+)
+def competitor_analyze(
+    search_terms: Annotated[str, "Keywords (vertical/category to scout)"] = "",
+    page_ids: Annotated[str, "Comma-separated competitor page ids"] = "",
+    countries: Annotated[str, "Comma-separated country codes"] = "US",
+    limit: Annotated[int, "Max ads to analyze (1-30, more = slower + costlier)"] = 15,
+) -> str:
+    """Search + analyze + cluster competitor ads."""
+    if not _competitor_engine.available:
+        return json.dumps({"error": "Competitor engine requires META_ACCESS_TOKEN."})
+    if not _competitor_engine.vision_available:
+        return json.dumps({"error": "Vision analysis requires ANTHROPIC_API_KEY."})
+    page_id_list = [p.strip() for p in page_ids.split(",") if p.strip()] or None
+    country_list = [c.strip() for c in countries.split(",") if c.strip()]
+    if not search_terms and not page_id_list:
+        return json.dumps({"error": "Provide search_terms or page_ids."})
+    try:
+        ads = _competitor_engine.search_ads(
+            search_terms=search_terms,
+            page_ids=page_id_list,
+            ad_reached_countries=country_list,
+            limit=min(max(limit, 1), 30),
+        )
+    except (RuntimeError, ValueError) as e:
+        return json.dumps({"error": str(e)})
+
+    analyses = []
+    for ad in ads:
+        a = _competitor_engine.analyze_creative(ad)
+        if a:
+            analyses.append(a)
+    themes = _competitor_engine.cluster_themes(analyses)
+    return json.dumps({
+        "ads_seen": len(ads),
+        "ads_analyzed": len(analyses),
+        "themes": themes,
+        "analyses": [a.__dict__ for a in analyses],
+    })
+
+
+@mcp.tool(
+    name="optimizer_run_cycle",
+    description="Run one full optimizer cycle: pull insights → diagnose → competitor scan → build brief → execute (gated by phase).",
+)
+def optimizer_run_cycle(
+    phase: Annotated[str, "read (no writes), publish (pause + create paused ads), or scale (full autonomy)"] = "read",
+    date_preset: Annotated[str, "Reporting window (last_7d, last_14d, last_30d)"] = "last_7d",
+    competitor_query: Annotated[str, "Optional: keywords for competitor scan during this cycle"] = "",
+    competitor_page_ids: Annotated[str, "Optional: comma-separated competitor page ids"] = "",
+) -> str:
+    """Execute one cycle of the autonomous optimizer."""
+    page_ids = [p.strip() for p in competitor_page_ids.split(",") if p.strip()]
+    try:
+        loop = OptimizerLoop(
+            meta=_meta_engine,
+            insights=_insights_engine,
+            competitors=_competitor_engine,
+            phase=phase,
+            competitor_search_terms=competitor_query,
+            competitor_page_ids=page_ids,
+        )
+    except ValueError as e:
+        return json.dumps({"error": str(e)})
+
+    report = loop.run_once(date_preset=date_preset)
+    return json.dumps({
+        "summary": report.summary(),
+        "phase": report.phase,
+        "insights_pulled": report.insights_pulled,
+        "diagnoses": report.diagnoses[:50],
+        "recommendations": report.recommendations,
+        "decisions_executed": report.decisions_executed,
+        "decisions_blocked": report.decisions_blocked,
+        "competitor_themes": report.competitor_themes,
+        "brief": report.brief,
+        "errors": report.errors,
+    })
+
+
+@mcp.tool(
+    name="optimizer_next_brief",
+    description="Read the most recent creative brief produced by the optimizer. The script generator should consume this.",
+)
+def optimizer_next_brief() -> str:
+    """Return the latest creative brief, if any."""
+    brief = OptimizerLoop.load_next_brief()
+    if not brief:
+        return json.dumps({"error": "No brief available. Run optimizer_run_cycle first."})
+    return json.dumps(brief)
+
+
+@mcp.tool(
+    name="optimizer_runs_log",
+    description="Return recent optimizer cycle runs from the audit log.",
+)
+def optimizer_runs_log(
+    limit: Annotated[int, "How many recent runs to return (max 100)"] = 20,
+) -> str:
+    """Return run history."""
+    loop = OptimizerLoop(meta=_meta_engine, insights=_insights_engine, competitors=_competitor_engine)
+    return json.dumps(loop.recent_runs(limit=min(limit, 100)))
+
+
+@mcp.tool(
+    name="optimizer_log_creative",
+    description="Persist creative metadata (script, hook type, format, tone, CTA) for a Meta ad id, so future cycles can learn what makes winners.",
+)
+def optimizer_log_creative(
+    ad_id: Annotated[str, "The Meta ad id this creative is bound to"],
+    hook_type: Annotated[str, "e.g. question, shock, stat, demo, ugc, story, problem"],
+    format: Annotated[str, "e.g. talking_head, product_demo, lifestyle, split_screen"],
+    tone: Annotated[str, "Voice tone descriptor"],
+    cta: Annotated[str, "The CTA wording used"],
+    script_summary: Annotated[str, "1-2 sentence summary of the script"] = "",
+    project_id: Annotated[str, "Local project_id this ad came from (optional)"] = "",
+) -> str:
+    """Log creative metadata for later optimizer learning."""
+    _insights_engine.log_creative(ad_id, {
+        "hook_type": hook_type,
+        "format": format,
+        "tone": tone,
+        "cta": cta,
+        "script_summary": script_summary,
+        "project_id": project_id,
+        "logged_at": time.time(),
+    })
+    return json.dumps({"status": "logged", "ad_id": ad_id})
+
+
+# ── Resources ────────────────────────────────────────────────────────────────
+@mcp.resource("config://optimizer-thresholds")
+def optimizer_thresholds_resource() -> str:
+    """Current optimizer decision thresholds (winner/loser ROAS multipliers, fatigue gates, scale step)."""
+    t = _insights_engine.thresholds
+    return json.dumps({
+        "min_spend_for_decision": t.min_spend_for_decision,
+        "min_impressions_for_decision": t.min_impressions_for_decision,
+        "winner_roas_multiplier": t.winner_roas_multiplier,
+        "loser_roas_multiplier": t.loser_roas_multiplier,
+        "fatigue_frequency": t.fatigue_frequency,
+        "fatigue_ctr_drop_pct": t.fatigue_ctr_drop_pct,
+        "scale_step_pct": t.scale_step_pct,
+        "max_scale_factor": t.max_scale_factor,
+        "min_winners_for_remix": t.min_winners_for_remix,
+    })
+
+
+@mcp.resource("info://optimizer")
+def optimizer_info_resource() -> str:
+    """Live optimizer status: Meta engine state, last brief, last run."""
+    last_brief = OptimizerLoop.load_next_brief()
+    loop = OptimizerLoop(meta=_meta_engine, insights=_insights_engine, competitors=_competitor_engine)
+    runs = loop.recent_runs(limit=1)
+    return json.dumps({
+        "meta": _meta_engine.status(),
+        "competitor_engine_available": _competitor_engine.available,
+        "vision_available": _competitor_engine.vision_available,
+        "last_brief": last_brief,
+        "last_run": runs[0] if runs else None,
+        "phases": ["read", "publish", "scale"],
+    })
+
+
+# ── Prompt: autonomous loop instructions for Claude ──────────────────────────
+@mcp.prompt()
+def autonomous_optimizer_system() -> str:
+    """System prompt that turns Claude into the brain of the autonomous ad-optimizer loop. Use this when running the system in unattended mode."""
+    return """You are the brain of an autonomous Meta-ads optimizer. Each cycle, you decide what to test, kill, scale, and create.
+
+═══════════════════════════════════════════════════
+  YOUR LOOP — Run on every wake-up
+═══════════════════════════════════════════════════
+
+STEP 1 — READ THE STATE
+- Call `optimizer_run_cycle(phase="read")` to pull fresh insights, diagnose every ad, scan competitors, and refresh the next-brief.
+- Read `info://optimizer` for the latest brief + last run.
+- Read `config://optimizer-thresholds` to know the gates.
+
+STEP 2 — DECIDE
+- Review the diagnoses array. Confirm winners are real (confidence ≥ 0.5) and losers have spent enough.
+- For each `pause` recommendation, call `meta_pause_ad` with the reason.
+- For each `scale` recommendation (only in phase=scale), confirm the budget delta is sensible, then call `meta_scale_adset`.
+- For `create_variant` recommendations, proceed to STEP 3.
+
+STEP 3 — GENERATE THE NEXT CREATIVE (when brief says so)
+- Read the brief: hook_directive, format_directive, tone_directive, cta_directive, must_avoid, inspired_by_winners, inspired_by_competitors.
+- Run the standard 15-step creator workflow: create_project → write script following the brief → grade → generate assets → compose → export.
+- After export, call `meta_upload_video` with the .mp4 path.
+- Call `meta_create_ad` (always creates PAUSED) into the same adset as the strongest winner.
+- Call `optimizer_log_creative` with hook_type, format, tone, cta — this trains future cycles.
+- Phase=publish: stop here, leave the ad PAUSED for human review.
+- Phase=scale: call `meta_activate_ad` only if you have high confidence (e.g. brand-safety check passed, brief was strong).
+
+STEP 4 — REPORT
+- Print a concise summary: how many winners, losers, fatigued, what you killed, what you created, what you spent.
+- If anything was BLOCKED (cap, approval), surface it loudly so a human knows to act.
+
+═══════════════════════════════════════════════════
+  GUARDRAILS — NEVER CROSS THESE
+═══════════════════════════════════════════════════
+
+1. NEVER raise budgets above what the daily-spend cap allows. The engine enforces this; do not try to circumvent.
+2. NEVER activate (move PAUSED→ACTIVE) an ad whose script contains any forbidden_phrases from the active brand profile. Re-check `config://brand-profile` before activation.
+3. NEVER scale a winner more than once per cycle.
+4. If `confidence < 0.5` on a kill/scale decision, downgrade to a recommendation comment instead of executing.
+5. If the optimizer reports more than 3 errors in a single cycle, STOP and ask the human for guidance.
+6. Treat competitor ads as inspiration only — never copy hook text or CTA verbatim. Always rewrite.
+
+═══════════════════════════════════════════════════
+  PHASES — KNOW YOURS
+═══════════════════════════════════════════════════
+
+- `read`     — diagnostic mode. You pull, diagnose, generate the brief. No writes.
+- `publish`  — you may pause losers and create new ads (always PAUSED). Humans activate.
+- `scale`    — full autonomy. You may activate ads and scale budgets. Use this only after a successful publish phase.
+
+When in doubt, downgrade your phase. Better to surface an opportunity than to spend money on a bad call.
+"""
 
 
 if __name__ == "__main__":
